@@ -98,7 +98,12 @@ const PROXY_REG_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Inter
 function registryProxy(via: 'reg' | 'ps'): string {
   try {
     if (via === 'reg') {
-      const out = execFileSync('reg', ['query', PROXY_REG_KEY], { encoding: 'utf8', timeout: 4000, windowsHide: true });
+      const out = execFileSync('reg', ['query', PROXY_REG_KEY], {
+        encoding: 'utf8',
+        timeout: 4000,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
       const enabled = /ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(out);
       const server = /ProxyServer\s+REG_SZ\s+([^\r\n]+)/i.exec(out)?.[1]?.trim() ?? '';
       return enabled && server ? pickProxy(server) : '';
@@ -110,6 +115,7 @@ function registryProxy(via: 'reg' | 'ps'): string {
       encoding: 'utf8',
       timeout: 6000,
       windowsHide: true,
+      stdio: ['ignore', 'pipe', 'ignore'],
     });
     const parsed = JSON.parse(out) as { ProxyEnable?: number; ProxyServer?: string };
     return Number(parsed.ProxyEnable ?? 0) === 1 && parsed.ProxyServer ? pickProxy(parsed.ProxyServer) : '';

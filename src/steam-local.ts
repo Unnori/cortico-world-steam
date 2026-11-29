@@ -59,6 +59,7 @@ export function readRegistry(): RunningState {
         encoding: 'utf8',
         timeout: 5000,
         windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
       });
       // 形如:    RunningAppID    REG_DWORD    0x431124
       const match = /REG_DWORD\s+0x([0-9a-fA-F]+)/.exec(out);
@@ -85,7 +86,7 @@ export function detectSteamPath(cfg: SteamConfig): string {
       const out = execFileSync(
         'powershell',
         ['-NoProfile', '-NonInteractive', '-Command', "(Get-ItemProperty 'HKCU:\\Software\\Valve\\Steam').SteamPath"],
-        { encoding: 'utf8', timeout: 8000, windowsHide: true },
+        { encoding: 'utf8', timeout: 8000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
       ).trim();
       if (out) return out.replace(/\//g, '\\');
     } catch {
