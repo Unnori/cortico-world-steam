@@ -1,5 +1,27 @@
 # 更新日志
 
+## 1.1.0
+
+全面升级 Steam World：迁移至纯 HTTPS 网页接口零桌面冲突架构，新增单次会话、吃灰盲盒、截图库、愿望单/史低盯梢、好友备注与搭子置顶、三页签风险隔离面板及可选本机 Millennium 发私聊桥接。
+
+### 新增能力
+- **纯 HTTPS Steam 网页接口联动（零桌面冲突）**：基于 `steam-session`（`WebBrowser` 平台）手机 App 扫码换取网页 `access_token`，彻底移除 `steam-user` 与 CM WebSocket 长连接，物理上绝不挤掉本机 PC Steam「好友与聊天」。按需提供局内副状态（Rich Presence 中文本地化）、好友在线/在玩/备注昵称、账号新增游戏授权提醒（`steam.purchase`）、固定开黑搭子雷达（`steam.squad`）、私密愿望单同步、社区通知（`steam.notification`）与好友私聊收件/查历史（`steam.message` / `steam_chat_history`）。
+- **好友备注、游戏识别、搭子置顶与 Steam 风格好友矩阵**：
+  - 接入 `IPlayerService/GetNicknameList/v1/` 按 `真名(昵称)` 展示备注，接入 `IStoreBrowseService/GetItems/v1/` 批量解析中文游戏名；64 位非 Steam 快捷方式或未命中商店 ID 统一标注为 `非Steam游戏中`。
+  - `steam_friends` 自动将固定开黑搭子置顶并标注 `[开黑搭子]`（离线时同样展示）。
+  - WebUI 好友列表采用 Steam 原生配色（游戏中绿 / 在线蓝 / 离开琥珀 / 离线灰），支持搜索、状态筛选、手动刷新状态、隐藏真实 SteamID64 及吸顶表头层叠修复。
+- **可选本机 Millennium 发私聊桥接插件（高风险隔离区）**：内置检测、一键安装/更新与卸载配套 Millennium 插件 `cortico-steam-bridge`（Lua 后端 + Steam SharedJSContext 前端），经 `127.0.0.1` 随机端口 + 每会话随机 Bearer Token（拒绝浏览器 `Origin` 头）复用本机 Steam 既有连接直发私聊、绝不顶号；权限与「配置」页私聊开关、白名单及确认门严格分离。
+- **私聊状态实时内部同步（`steam.chat_state`）**：热切 `friendChatMode`、白名单或 Millennium 桥接上下线后，在外部私聊到达前自动同步可信内部快照事件（`origin: 'internal'`、`tags: ['snapshot']`），避免会话系统前缀滞后同时守住内外信任边界。
+- **单次游玩会话、吃灰盲盒与工具过滤**：新增 `SessionStore` 记录每局时长/副状态/新解锁成就；新增 `steam_pick` 随机抽选吃灰游戏；内置过滤 OBS、Wallpaper Engine、Lossless Scaling、SteamVR 等非游戏工具软件。
+- **本地截图库、愿望单与史低降价盯梢**：新增 `steam_screenshots` / `steam.screenshot` 与 `steam_wishlist` / `steam.deal`，支持目标价提醒与本区 ITAD 史低对比。
+- **网络代理配置与一键测速**：支持 `auto` / `direct` / 手动 `HTTP` 与 `SOCKS5` 代理及面板一键连通测速；国内网络不可达时优雅降级返回本机事实并启用短熔断。
+
+### 安全、隐私与规范加固
+- **敏感开关默认全部关闭**：`screenshotReachOut`、`friendsEnabled`、`cmEnabled`、`communityNotify` 默认为 `false`，`friendChatMode` 默认为 `'off'`；隐私组高风险项全部标注 `'x-warning': true`。
+- **WebUI 三页签风险隔离**（`apikey` 代理与只读密钥 / `account` 账号登录与本机桥接高风险隔离区 / `social` 搭子与私聊需登录区），各页签严格按方法白名单隔离 RPC。
+- **外发私聊机械确认门与信任边界**：`steam_chat_send` 启用 `barrierAfter: true`、已知好友强校验、白名单校验、中止信号检查与 `relay` 模式跨轮 `confirm_token` 确认门；外部事件统一 `origin: 'external'` 与 `senderKey`，不混写系统规则。
+- **工程与发布规范**：清理未使用的 `steam-user` 依赖，新增 `pnpm-workspace.yaml` 显式声明 pnpm 11 构建脚本策略，补齐 GitHub Actions CI 与 npm Trusted Publishing 发布工作流。
+
 ## 1.0.2
 
 解锁成就时能通知了,而且不需要 API key。
@@ -9,39 +31,15 @@
 - 稀有度取自本地成就缓存里的 `flAchieved`,解锁时间取自 `rtUnlocked` —— 两个字段 Steam
   客户端一直写在 `librarycache/<appid>.json` 里,只是之前没读。**不配 API key 也能用。**
 - 新增两个配置项:`achievementReachOut`(默认开)与 `achievementThreshold`(默认 35%)。
-  门槛可调:调到 15 只报稀有及以上,调到 1 只报传说级。
-- 环境提示词加了「收到成就通知后怎么反应」:越稀有越值得让桌宠做动作或表情,普通成分别演戏。
-- 环境提示词大幅精简并重写成**对 bot 说的行动指令**:96 行压到 40 行,通篇去掉第三人称代词。
-  原来是描述性的旁白(「这人是谁 → `steam_profile`」),现在是可执行的规则(「账号档案 → `steam_profile`」)。
-- `steam.account` 的取值从「他的 Steam 昵称是「X」」改成 `Steam 昵称:X`,同样去掉人称。
 - 修掉 `reachOut` 误伤:关掉「开游戏递话」会连带让成就通知也停掉。两者现在是独立开关。
 - 修掉缺解锁时间的已解锁成就被反复当成「刚解锁」的问题,避免每次重建基线都重播历史成就。
-- 新增 12 条测试,覆盖稀有度分档、快照比对、首次不误报与候选筛选。
 
 ## 1.0.1
 
 - 换扩展卡片图标:改用 `src/icon.png`(512×512),替掉原来的 `icon.svg`。
-- 修掉「系统提示词」页报的「`steam.now`、`steam.account` 未提供值,占位符将原样保留」:
-  模板占位符补上 `vars` 声明。这两个值本来就每轮正常填进前缀,是声明漏了让编辑页面板取不到值。
-  **提示词本身没坏过,不用改任何配置。**
-- 修掉 API key 自检绕过用户代理:它用裸 `fetch` 直连,其余请求都走统一网络出口。
-  结果是配了代理、代理又不通时,「key 被拒」会被误报,而这条自检正是用来说明失败原因的。
-- 新增两条测试:模板占位符、`vars` 声明与运行时取值三者必须一致。原来只盖了运行时那条链,
-  漏声明才能一路溜进编辑页。
-- 清掉一个只写不读的字段。
+- 模板占位符补上 `vars` 声明。
+- 修掉 API key 自检绕过用户代理的问题。
 
 ## 1.0.0
 
-首个公开版本。
-
-- 九个工具:现在在玩什么、每款时长、最近两周、库、成就、价格与史低、账号档案、好友在线、状态自检
-- 数据全部读本机 Steam,不写任何文件;**不配 key 也能用**
-- 价格按你所在区算:现价取 Steam 官方价,史低取 IsThereAnyDeal 的国区口径,**不做美元换算**
-- 成就读单款明细(不是索引),缺哪几个按全服完成率排
-- 环境提示词带「现在在玩」「这人的昵称」两个占位符,每轮自动刷新
-- 内置系统代理探测:开着 Clash 也能正常访问 Steam 的接口
-
-## 0.x(未公开发布)
-
-1.0.0 之前在本地迭代了十来个版本,做的是这些事:三方对账防误报、成就从索引改读单款明细、
-不同地区的价格分开缓存、中文游戏名解析、系统代理支持、提示词占位符。细节见 git 历史。
+首个公开版本，提供 9 个基础只读工具、三方交叉校验、同区史低查询与系统代理探测。

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { resetProxyCache, setProxy } from '../src/http.ts';
 import { PriceCache, fetchSteamPrice, formatAmount, formatMinor, itadPrices, resetStoreThrottle, searchSteamAppId, storeCooldownLeft } from '../src/price.ts';
 
 /** 造一个最小可用的 fetch 响应。 */
@@ -11,10 +12,12 @@ function jsonResponse(payload: unknown) {
 
 beforeEach(() => {
   resetStoreThrottle();
+  setProxy('direct');
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  resetProxyCache();
 });
 
 describe('fetchSteamPrice', () => {
@@ -34,9 +37,19 @@ describe('fetchSteamPrice', () => {
     }
   });
 
-  it('没有 price_overview 但 is_free 时判免费', async () => {
-    vi.stubGlobal('fetch', async () => jsonResponse({ '570': { success: true, data: { is_free: true } } }));
+  it('没有 price_overview 但 is_free 时判免费,并请求 basic+price_overview', async () => {
+    let seenUrl = '';
+    vi.stubGlobal('fetch', async (input: string | URL) => {
+      seenUrl = String(input);
+      return jsonResponse({ '570': { success: true, data: { is_free: true } } });
+    });
     expect((await fetchSteamPrice('570', 'cn')).kind).toBe('free');
+    expect(seenUrl).toContain('filters=basic,price_overview');
+  });
+
+  it('data 为空数组时判不可售', async () => {
+    vi.stubGlobal('fetch', async () => jsonResponse({ '570': { success: true, data: [] } }));
+    expect((await fetchSteamPrice('570', 'cn')).kind).toBe('unavailable');
   });
 
   it('success=false 时判这个区不卖', async () => {

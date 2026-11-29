@@ -158,60 +158,75 @@ export function toSteamId64(id: string): string {
   return (STEAM_ID64_BASE + BigInt(text)).toString();
 }
 
+/** 从 `openBrace` 指向的 `{` 出发,跳过带转义的双引号字符串,找到配对的 `}` 下标。 */
+function findMatchingBrace(text: string, openBrace: number): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = openBrace; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth += 1;
+    } else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return text.length;
+}
+
+/** 定位某个命名的 VDF 块体(不含最外层花括号),忽略大小写。 */
+function extractVdfBlock(text: string, key: string): string {
+  const re = new RegExp(`"${key}"\\s*\\{`, 'i');
+  const at = text.search(re);
+  if (at < 0) return '';
+  const open = text.indexOf('{', at);
+  if (open < 0) return '';
+  const close = findMatchingBrace(text, open);
+  return text.slice(open + 1, close);
+}
+
 /**
- * 极简 VDF 解析:只需要从 localconfig.vdf 的 apps 段里抠出每个 appid 的
- * Playtime / LastPlayed。不追求通用,只认这一种形状。
+ * 极简 VDF 解析:只需要从 localconfig.vdf 的 Steam -> apps 段里抠出每个 appid 的
+ * Playtime / LastPlayed。跳过引号内花括号(如 LaunchOptions),防止配平错位。
  */
 export function parsePlaytimes(text: string): Map<string, { playtime: number; lastPlayed: number }> {
   const out = new Map<string, { playtime: number; lastPlayed: number }>();
 
-  // 先定位 "apps" { ... } 段(用括号配平,别被嵌套块骗了)
-  const appsAt = text.search(/"apps"\s*\{/);
-  if (appsAt < 0) return out;
-  const braceStart = text.indexOf('{', appsAt);
-  let depth = 0;
-  let end = text.length;
-  for (let i = braceStart; i < text.length; i += 1) {
-    const ch = text[i];
-    if (ch === '{') depth += 1;
-    else if (ch === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        end = i;
-        break;
-      }
-    }
-  }
-  const section = text.slice(braceStart + 1, end);
+  // 优先定位 Software/Valve/Steam 下的 apps 段,避免命中文档前面的其他同名段
+  const steamBlock = extractVdfBlock(text, 'Steam');
+  const section = (steamBlock ? extractVdfBlock(steamBlock, 'apps') : '') || extractVdfBlock(text, 'apps');
+  if (!section) return out;
 
-  // 在 apps 段里逐块扫 "appid" { ... }
+  // 在 apps 段里逐块扫顶层 "appid" { ... }
   const re = /"(\d{2,8})"\s*\{/g;
   let match: RegExpExecArray | null;
   while ((match = re.exec(section)) !== null) {
     const appid = match[1];
     const bodyStart = match.index + match[0].length - 1;
-    let d = 0;
-    let bodyEnd = section.length;
-    for (let i = bodyStart; i < section.length; i += 1) {
-      if (section[i] === '{') d += 1;
-      else if (section[i] === '}') {
-        d -= 1;
-        if (d === 0) {
-          bodyEnd = i;
-          break;
-        }
-      }
-    }
-    const body = section.slice(bodyStart, bodyEnd);
-    const playtime = /"Playtime"\s+"(\d+)"/.exec(body);
-    const lastPlayed = /"LastPlayed"\s+"(\d+)"/.exec(body);
+    const bodyEnd = findMatchingBrace(section, bodyStart);
+    const body = section.slice(bodyStart + 1, bodyEnd);
+    const playtime = /"Playtime"\s+"(\d+)"/i.exec(body);
+    const lastPlayed = /"LastPlayed"\s+"(\d+)"/i.exec(body);
     if (playtime) {
       out.set(appid, {
         playtime: Number(playtime[1]),
         lastPlayed: lastPlayed ? Number(lastPlayed[1]) * 1000 : 0,
       });
     }
-    re.lastIndex = bodyEnd;
+    re.lastIndex = Math.min(bodyEnd + 1, section.length);
   }
   return out;
 }
@@ -360,13 +375,13 @@ export function readGameAchievements(steamPath: string, steamId: string, appid: 
     const data = (entry?.[1] as any)?.data;
     if (!data) return null;
 
-    const items: AchievementItem[] = [];
+    const byId = new Map<string, AchievementItem>();
     const push = (list: any, achieved: boolean, hidden: boolean): void => {
       if (!Array.isArray(list)) return;
       for (const item of list) {
         const id = String(item?.strID ?? '');
         if (!id) continue;
-        items.push({
+        const next: AchievementItem = {
           id,
           name: String(item?.strName ?? ''),
           description: String(item?.strDescription ?? ''),
@@ -375,12 +390,24 @@ export function readGameAchievements(steamPath: string, steamId: string, appid: 
           // rtUnlocked 是秒;未解锁的条目也有这个字段,值为 0
           unlockedAt: Number(item?.rtUnlocked ?? 0) * 1000,
           rarity: Number(item?.flAchieved ?? 0),
-        });
+        };
+        const prev = byId.get(id);
+        // 同一成就同时出现在多个分组时去重,保留更完整的已解锁/带时间/带稀有度版本
+        if (!prev || (!prev.achieved && next.achieved) || (prev.unlockedAt <= 0 && next.unlockedAt > 0)) {
+          byId.set(id, {
+            ...next,
+            name: next.name || prev?.name || '',
+            description: next.description || prev?.description || '',
+            rarity: next.rarity > 0 ? next.rarity : prev?.rarity ?? 0,
+            hidden: next.hidden || prev?.hidden || false,
+          });
+        }
       }
     };
     push(data.vecHighlight, true, false);      // 已解锁(高亮)
     push(data.vecUnachieved, false, false);    // 未解锁
     push(data.vecAchievedHidden, true, true);  // 隐藏且已解锁
+    const items = [...byId.values()];
 
     const countedFromItems = items.filter((item) => item.achieved).length;
     const total = Number(data.nTotal ?? 0) || items.length;
@@ -459,18 +486,21 @@ export function readLoginUsers(steamPath: string): LoginUser[] {
     return [];
   }
   const users: LoginUser[] = [];
-  // 每个账号是一个 "7656119…" { … } 块
-  const blockRe = /"(\d{17})"\s*\{([^{}]*)\}/g;
+  // 每个账号是一个 "7656119…" { … } 块,支持嵌套子块与不区分大小写的字段名
+  const blockRe = /"(\d{17})"\s*\{/g;
   let match: RegExpExecArray | null;
   while ((match = blockRe.exec(text)) !== null) {
-    const body = match[2];
-    const persona = /"PersonaName"\s*"([^"]*)"/.exec(body)?.[1] ?? '';
-    const timestamp = Number(/"timestamp"\s*"(\d+)"/.exec(body)?.[1] ?? 0);
+    const bodyStart = match.index + match[0].length - 1;
+    const bodyEnd = findMatchingBrace(text, bodyStart);
+    const body = text.slice(bodyStart + 1, bodyEnd);
+    const persona = /"PersonaName"\s*"([^"]*)"/i.exec(body)?.[1] ?? '';
+    const timestamp = Number(/"Timestamp"\s*"(\d+)"/i.exec(body)?.[1] ?? 0);
     users.push({
       steamId64: match[1],
       personaName: persona,
       lastLogin: Number.isFinite(timestamp) && timestamp > 0 ? timestamp * 1000 : 0,
     });
+    blockRe.lastIndex = Math.min(bodyEnd + 1, text.length);
   }
   return users;
 }

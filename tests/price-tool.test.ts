@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { resetProxyCache, setProxy } from '../src/http.ts';
 import { resetStoreThrottle } from '../src/price.ts';
 import { steamTools } from '../src/tools.ts';
 
@@ -46,6 +47,7 @@ async function callPrice(dataDir: string, args: Record<string, unknown>, country
       apiKey: '',
       timeoutMs: 3000,
       priceCountry: country,
+      proxy: 'direct',
     }),
     timezone: 'Asia/Shanghai',
     itadKey: () => 'test-itad-key',
@@ -60,11 +62,13 @@ let dir = '';
 
 beforeEach(() => {
   resetStoreThrottle();
+  setProxy('direct');
   dir = mkdtempSync(join(tmpdir(), 'steam-price-tool-'));
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  resetProxyCache();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -73,10 +77,11 @@ describe('steam_price:Steam 挂掉时的降级', () => {
     stubNetwork();
     const text = await callPrice(dir, { query: '赛博朋克 2077' });
 
-    expect(text).toContain('《赛博朋克 2077》(appid 1091500)');
-    expect(text).toContain('ITAD 记录的是 ¥89.00(-70%)');
-    expect(text).toContain('史低:¥89.00(ITAD,CN 区,全时段)');
-    expect(text).toContain('别处更便宜:¥79.00(GOG,-73%)');
+    expect(text).toContain('《赛博朋克 2077》(1091500)');
+    expect(text).toContain('ITAD兜底');
+    expect(text).toContain('¥89.00(-70%)');
+    expect(text).toContain('史低(CN): ¥89.00');
+    expect(text).toContain('别处更低: ¥79.00 (GOG -73%)');
     expect(text).toContain('IsThereAnyDeal');
   });
 
@@ -91,7 +96,7 @@ describe('steam_price:Steam 挂掉时的降级', () => {
     });
     const text = await callPrice(dir, { query: '1091500' });
     expect(after).toBe(0);
-    expect(text).toContain('取自本地缓存');
+    expect(text).toContain('缓存:');
   });
 
   it('refresh 时刷新失败,提示先用缓存', async () => {
@@ -110,12 +115,12 @@ describe('steam_price:Steam 挂掉时的降级', () => {
     });
 
     const first = await callPrice(dir, { query: '1091500' });
-    expect(first).toContain('Steam CN 现价:¥89.40 · -70%');
+    expect(first).toContain('Steam CN: ¥89.40 (-70%');
 
     steamOk = false;
     resetStoreThrottle();
     const second = await callPrice(dir, { query: '1091500', refresh: true });
-    expect(second).toContain('刷新没成功,先用本地缓存');
+    expect(second).toContain('刷新失败');
     expect(second).toContain('¥89.40');
   });
 });
@@ -152,12 +157,12 @@ describe('steam_price:地区与免费', () => {
     });
 
     const cn = await callPrice(dir, { query: '413150' }, 'CN');
-    expect(cn).toContain('CN 现价:¥48.00');
+    expect(cn).toContain('Steam CN: ¥48.00');
 
     currency = 'USD';
     resetStoreThrottle();
     const us = await callPrice(dir, { query: '413150' }, 'US');
-    expect(us).toContain('US 现价:$14.99');
+    expect(us).toContain('Steam US: $14.99');
     expect(us).not.toContain('¥48.00');
   });
 
@@ -179,8 +184,8 @@ describe('steam_price:地区与免费', () => {
     });
 
     const text = await callPrice(dir, { query: '730' }, 'CN');
-    expect(text).toContain('Steam:免费游戏');
-    expect(text).toContain('免费游戏,历史低价没有参考意义');
-    expect(text).not.toContain('ITAD 记录的是 ¥0.00');
+    expect(text).toContain('Steam: 免费游戏');
+    expect(text).toContain('免费游戏无参考意义');
+    expect(text).not.toContain('¥0.00');
   });
 });

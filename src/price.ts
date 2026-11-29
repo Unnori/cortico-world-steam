@@ -63,6 +63,7 @@ const STORE_MIN_GAP_MS = 1000;
 const STORE_COOLDOWN_MS = 90_000;
 let lastStoreCallAt = 0;
 let storeCooldownUntil = 0;
+let storeGateQueue: Promise<void> = Promise.resolve();
 
 /** 冷却还剩多久(毫秒);0 表示没在冷却。 */
 export function storeCooldownLeft(): number {
@@ -73,15 +74,30 @@ export function storeCooldownLeft(): number {
 export function resetStoreThrottle(): void {
   lastStoreCallAt = 0;
   storeCooldownUntil = 0;
+  storeGateQueue = Promise.resolve();
 }
 
-/** 通过返回 true,还在冷却返回 false(调用方直接判失败,不再发请求)。 */
+/** 通过返回 true,还在冷却返回 false(调用方直接判失败,不再发请求)。串行排队避免并发击穿间隔。 */
 async function storeGate(): Promise<boolean> {
-  if (Date.now() < storeCooldownUntil) return false;
-  const wait = STORE_MIN_GAP_MS - (Date.now() - lastStoreCallAt);
-  if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-  lastStoreCallAt = Date.now();
-  return true;
+  let allowed = false;
+  const run = async (): Promise<void> => {
+    if (Date.now() < storeCooldownUntil) {
+      allowed = false;
+      return;
+    }
+    const wait = STORE_MIN_GAP_MS - (Date.now() - lastStoreCallAt);
+    if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+    if (Date.now() < storeCooldownUntil) {
+      allowed = false;
+      return;
+    }
+    lastStoreCallAt = Date.now();
+    allowed = true;
+  };
+  const next = storeGateQueue.then(run, run);
+  storeGateQueue = next.catch(() => {});
+  await next;
+  return allowed;
 }
 
 function markStoreFailure(): void {
@@ -118,23 +134,26 @@ async function requestJson<T>(
 
 /** Steam 国区/某区现价。cc 是两位小写国家码。 */
 export async function fetchSteamPrice(appid: string, cc: string, timeoutMs = 8000): Promise<SteamPriceResult> {
+  // 必须带 basic 才会返回 is_free;只传 price_overview 时免费游戏没有 is_free 会被误判为不可售
   const url =
     `${STEAM_STORE}/api/appdetails?appids=${encodeURIComponent(appid)}` +
-    `&cc=${encodeURIComponent(cc.toLowerCase())}&l=schinese&filters=price_overview`;
+    `&cc=${encodeURIComponent(cc.toLowerCase())}&l=schinese&filters=basic,price_overview`;
   if (!(await storeGate())) return { kind: 'failed' };
   const data = await requestJson<Record<string, {
     success?: boolean;
-    data?: {
-      is_free?: boolean;
-      price_overview?: { currency?: string; initial?: number; final?: number; discount_percent?: number };
-    };
+    data?:
+      | {
+          is_free?: boolean;
+          price_overview?: { currency?: string; initial?: number; final?: number; discount_percent?: number };
+        }
+      | unknown[];
   }>>(url, { method: 'GET' }, timeoutMs, false);
   if (!data) {
     markStoreFailure();
     return { kind: 'failed' };
   }
   const entry = data[appid];
-  if (!entry?.success || !entry.data) return { kind: 'unavailable' };
+  if (!entry?.success || !entry.data || Array.isArray(entry.data)) return { kind: 'unavailable' };
 
   const overview = entry.data.price_overview;
   if (!overview) return entry.data.is_free ? { kind: 'free' } : { kind: 'unavailable' };
@@ -149,6 +168,115 @@ export async function fetchSteamPrice(appid: string, cc: string, timeoutMs = 800
       discountPercent: Number(overview.discount_percent ?? 0),
     },
   };
+}
+
+/**
+ * 批量查 Steam 现价（一次最多 30 个 appid，供愿望单/盯梢巡检用）。
+ * Steam 批量接口仅支持 filters=price_overview，因此返回 map 里只包含有定价的条目。
+ */
+export async function fetchSteamPricesBatch(
+  appids: readonly string[],
+  cc: string,
+  timeoutMs = 10_000,
+): Promise<Map<string, SteamPrice>> {
+  const out = new Map<string, SteamPrice>();
+  const clean = [...new Set(appids.filter((id) => /^\d+$/.test(id)))];
+  for (let i = 0; i < clean.length; i += 30) {
+    const chunk = clean.slice(i, i + 30);
+    if (!(await storeGate())) break;
+    const url =
+      `${STEAM_STORE}/api/appdetails?appids=${encodeURIComponent(chunk.join(','))}` +
+      `&cc=${encodeURIComponent(cc.toLowerCase())}&filters=price_overview`;
+    const data = await requestJson<
+      Record<
+        string,
+        {
+          success?: boolean;
+          data?: {
+            price_overview?: { currency?: string; initial?: number; final?: number; discount_percent?: number };
+          } | unknown[];
+        }
+      >
+    >(url, { method: 'GET' }, timeoutMs, false);
+    if (!data) {
+      markStoreFailure();
+      break;
+    }
+    for (const id of chunk) {
+      const entry = data[id];
+      if (!entry?.success || !entry.data || Array.isArray(entry.data)) continue;
+      const ov = entry.data.price_overview;
+      if (!ov) continue;
+      out.set(id, {
+        appid: id,
+        currency: ov.currency ?? '',
+        initial: Number(ov.initial ?? 0),
+        final: Number(ov.final ?? 0),
+        discountPercent: Number(ov.discount_percent ?? 0),
+      });
+    }
+  }
+  return out;
+}
+
+/** 批量查 ITAD 史低（一次最多 100 个 gameId）。 */
+export async function itadPricesBatch(
+  gameIds: readonly string[],
+  country: string,
+  apiKey: string,
+  timeoutMs = 15_000,
+): Promise<Map<string, HistoryLow>> {
+  const out = new Map<string, HistoryLow>();
+  if (!apiKey || gameIds.length === 0) return out;
+  const clean = [...new Set(gameIds.filter(Boolean))];
+  for (let i = 0; i < clean.length; i += 100) {
+    const chunk = clean.slice(i, i + 100);
+    const url = `${ITAD_API}/games/prices/v3?country=${encodeURIComponent(country.toUpperCase())}&key=${encodeURIComponent(apiKey)}`;
+    const data = await requestJson<
+      | Array<{ id?: string; historyLow?: RawLow; deals?: RawDeal[] }>
+      | Record<string, { historyLow?: RawLow; deals?: RawDeal[] }>
+    >(
+      url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(chunk),
+      },
+      timeoutMs,
+    );
+    if (!data) continue;
+    const pairs: Array<[string, { historyLow?: RawLow; deals?: RawDeal[] }]> = Array.isArray(data)
+      ? data.filter((e) => e?.id).map((e) => [String(e.id), e])
+      : Object.entries(data);
+    for (const [id, entry] of pairs) {
+      const low = entry?.historyLow;
+      if (!low?.all) continue;
+      const deals = Array.isArray(entry.deals) ? entry.deals : [];
+      const toDeal = (deal: RawDeal | undefined): ShopDeal | null =>
+        deal && typeof deal.price?.amount === 'number'
+          ? {
+              shop: deal.shop?.name ?? '未知商店',
+              amount: Number(deal.price.amount),
+              currency: deal.price.currency ?? '',
+              cut: Number(deal.cut ?? 0),
+            }
+          : null;
+      const cheapest = deals
+        .filter((d) => typeof d.price?.amount === 'number')
+        .filter((d) => (d.shop?.name ?? '').toLowerCase() !== 'steam')
+        .sort((a, b) => (a.price!.amount as number) - (b.price!.amount as number))[0];
+      const steamDeal = deals.find((d) => (d.shop?.name ?? '').toLowerCase() === 'steam');
+      out.set(id, {
+        currency: low.all.currency ?? '',
+        all: Number(low.all.amount ?? 0),
+        y1: typeof low.y1?.amount === 'number' ? low.y1.amount : null,
+        m3: typeof low.m3?.amount === 'number' ? low.m3.amount : null,
+        bestNow: toDeal(cheapest),
+        steamNow: toDeal(steamDeal),
+      });
+    }
+  }
+  return out;
 }
 
 export type SteamSearchResult =

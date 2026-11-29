@@ -1,5 +1,19 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ITAD_SECRET_NAME, STEAM_SECRET_NAME, invokeSteamPanel, keyState } from '../src/settings.ts';
+import { STEAM_DEFAULTS } from '../src/config.ts';
+import {
+  ITAD_SECRET_NAME,
+  STEAM_ACCOUNT_PANEL_ID,
+  STEAM_PANEL_ID,
+  STEAM_SECRET_NAME,
+  STEAM_SOCIAL_PANEL_ID,
+  invokePanelScoped,
+  invokeSteamPanel,
+  keyState,
+  steamConfigGroups,
+} from '../src/settings.ts';
 
 function makeDeps(initial: Record<string, string> = {}) {
   const store = new Map(Object.entries(initial));
@@ -58,8 +72,188 @@ describe('面板:保存与校验', () => {
     expect('error' in out).toBe(true);
   });
 
+  it('CRLF 换行的 .env 清除指定 key 不破坏其他行', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'steam-env-'));
+    const envPath = join(dir, '.env');
+    writeFileSync(envPath, `OTHER_KEY=123\r\n${STEAM_SECRET_NAME}=${'a'.repeat(32)}\r\nTAIL_KEY=456\r\n`, 'utf8');
+    const deps = {
+      secret: () => '',
+      storeSecret: () => {},
+      envFile: () => envPath,
+    };
+    const out = invokeSteamPanel(deps, 'clear', []);
+    const after = readFileSync(envPath, 'utf8');
+    rmSync(dir, { recursive: true, force: true });
+    expect('error' in out).toBe(false);
+    expect(after).toBe('OTHER_KEY=123\r\nTAIL_KEY=456\r\n');
+  });
+
+  it('面板支持手动代理保存、直连/自动切换与格式校验', () => {
+    let savedProxy = 'auto';
+    let reconnected = 0;
+    const { deps } = makeDeps();
+    const extDeps = {
+      ...deps,
+      getProxy: () => savedProxy,
+      saveProxy: (v: string) => {
+        savedProxy = v;
+      },
+      cmReconnect: () => {
+        reconnected += 1;
+      },
+    };
+    const bad = invokeSteamPanel(extDeps, 'proxy-save', ['ftp://127.0.0.1:21']);
+    expect('error' in bad).toBe(true);
+
+    const okHttp = invokeSteamPanel(extDeps, 'proxy-save', ['127.0.0.1:7897']);
+    expect('error' in okHttp).toBe(false);
+    expect(savedProxy).toBe('http://127.0.0.1:7897');
+
+    const okSocks = invokeSteamPanel(extDeps, 'proxy-save', ['socks5://127.0.0.1:7897']);
+    expect('error' in okSocks).toBe(false);
+    expect(savedProxy).toBe('socks5://127.0.0.1:7897');
+
+    const okDirect = invokeSteamPanel(extDeps, 'proxy-save', ['direct']);
+    expect('error' in okDirect).toBe(false);
+    expect(savedProxy).toBe('direct');
+    expect(reconnected).toBe(3);
+  });
+
+  it('面板支持保存固定搭子名单与登出清 token', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'steam-auth-env-'));
+    const envPath = join(dir, '.env');
+    writeFileSync(envPath, 'STEAM_REFRESH_TOKEN=dummy.jwt.token\nOTHER=1\n', 'utf8');
+    let savedSquad = '';
+    let loggedOut = false;
+    const outSquad = invokeSteamPanel(
+      {
+        secret: () => '',
+        storeSecret: () => {},
+        envFile: () => envPath,
+        getSquadFriends: () => savedSquad,
+        saveSquadFriends: (v) => {
+          savedSquad = v;
+        },
+        cmLogout: () => {
+          loggedOut = true;
+        },
+      },
+      'squad-save',
+      ['Alice, 76561198083722517'],
+    );
+    expect('error' in outSquad).toBe(false);
+    expect(savedSquad).toBe('Alice, 76561198083722517');
+
+    invokeSteamPanel(
+      {
+        secret: () => '',
+        storeSecret: () => {},
+        envFile: () => envPath,
+        cmLogout: () => {
+          loggedOut = true;
+        },
+      },
+      'auth-logout',
+      [],
+    );
+    const after = readFileSync(envPath, 'utf8');
+    rmSync(dir, { recursive: true, force: true });
+    expect(loggedOut).toBe(true);
+    expect(after).not.toContain('STEAM_REFRESH_TOKEN');
+    expect(after).toContain('OTHER=1');
+  });
+
   it('未知方法返回错误', () => {
     const { deps } = makeDeps();
     expect('error' in invokeSteamPanel(deps, 'nope', [])).toBe(true);
+  });
+
+  it('三页签隔离：各面板仅允许调用自身风险域内的方法，且支持私聊白名单与合并保存', async () => {
+    let savedSquad = '';
+    let savedAllowlist = '';
+    const { deps } = makeDeps();
+    const fullDeps = {
+      ...deps,
+      getSquadFriends: () => savedSquad,
+      saveSquadFriends: (v: string) => {
+        savedSquad = v;
+      },
+      getFriendChatAllowlist: () => savedAllowlist,
+      saveFriendChatAllowlist: (v: string) => {
+        savedAllowlist = v;
+      },
+    };
+
+    // apikey 面板不能调账号扫码或社交名单
+    const blockedQr = (await invokePanelScoped(STEAM_PANEL_ID, fullDeps, 'qr-start', [])) as { error?: string };
+    expect(blockedQr.error).toBeTruthy();
+    const blockedSquad = (await invokePanelScoped(STEAM_PANEL_ID, fullDeps, 'squad-save', ['Alice'])) as { error?: string };
+    expect(blockedSquad.error).toBeTruthy();
+
+    // account 面板不能调写 API key 或社交名单
+    const blockedSave = (await invokePanelScoped(STEAM_ACCOUNT_PANEL_ID, fullDeps, 'save', ['a'.repeat(32)])) as { error?: string };
+    expect(blockedSave.error).toBeTruthy();
+
+    // social 面板可以单独保存白名单或合并保存搭子+白名单，但不能扫码登录
+    const okAllow = (await invokePanelScoped(STEAM_SOCIAL_PANEL_ID, fullDeps, 'allowlist-save', ['Alice, 76561198083722517'])) as { error?: string };
+    expect(okAllow.error).toBeUndefined();
+    expect(savedAllowlist).toBe('Alice, 76561198083722517');
+
+    const okBoth = (await invokePanelScoped(STEAM_SOCIAL_PANEL_ID, fullDeps, 'social-save', ['Bob', 'Alice'])) as { error?: string };
+    expect(okBoth.error).toBeUndefined();
+    expect(savedSquad).toBe('Bob');
+    expect(savedAllowlist).toBe('Alice');
+
+    const blockedSocialQr = (await invokePanelScoped(STEAM_SOCIAL_PANEL_ID, fullDeps, 'qr-start', [])) as { error?: string };
+    expect(blockedSocialQr.error).toBeTruthy();
+
+    // Millennium 桥接方法仅允许在 account 高风险页签调用；好友刷新仅允许在 social 页签调用
+    const blockedBridgeOnApi = (await invokePanelScoped(STEAM_PANEL_ID, fullDeps, 'bridge-install', [])) as { error?: string };
+    expect(blockedBridgeOnApi.error).toBeTruthy();
+    const blockedBridgeOnSocial = (await invokePanelScoped(STEAM_SOCIAL_PANEL_ID, fullDeps, 'bridge-install', [])) as { error?: string };
+    expect(blockedBridgeOnSocial.error).toBeTruthy();
+    const okBridgeStatus = (await invokePanelScoped(STEAM_ACCOUNT_PANEL_ID, fullDeps, 'bridge-status', [])) as { error?: string; bridge?: unknown };
+    expect(okBridgeStatus.error).toBeUndefined();
+    expect(okBridgeStatus.bridge).toBeTruthy();
+
+    let refreshed = 0;
+    const refreshDeps = {
+      ...fullDeps,
+      refreshFriends: async () => {
+        refreshed += 1;
+        return { ok: true, count: 3 };
+      },
+    };
+    const blockedRefreshOnApi = (await invokePanelScoped(STEAM_PANEL_ID, refreshDeps, 'friends-refresh', [])) as { error?: string };
+    expect(blockedRefreshOnApi.error).toBeTruthy();
+    const okRefresh = (await invokePanelScoped(STEAM_SOCIAL_PANEL_ID, refreshDeps, 'friends-refresh', [])) as { error?: string };
+    expect(okRefresh.error).toBeUndefined();
+    expect(refreshed).toBe(1);
+  });
+
+  it('隐私默认值全部默认关闭，且配置组拆分为基础与高风险隐私两组并标 x-warning', () => {
+    expect(STEAM_DEFAULTS.screenshotReachOut).toBe(false);
+    expect(STEAM_DEFAULTS.friendsEnabled).toBe(false);
+    expect(STEAM_DEFAULTS.cmEnabled).toBe(false);
+    expect(STEAM_DEFAULTS.communityNotify).toBe(false);
+    expect(STEAM_DEFAULTS.friendChatMode).toBe('off');
+
+    const groups = steamConfigGroups('zh');
+    expect(groups.map((g) => g.id)).toEqual(['world:steam', 'world:steam:privacy']);
+    const privProps = groups[1].schema.properties as unknown as Record<string, Record<string, unknown>>;
+    expect(privProps['worlds.steam.screenshotReachOut']['x-warning']).toBe(true);
+    expect(privProps['worlds.steam.friendsEnabled']['x-warning']).toBe(true);
+    expect(privProps['worlds.steam.cmEnabled']['x-warning']).toBe(true);
+    expect(privProps['worlds.steam.friendChatMode']['x-warning']).toBe(true);
+    expect(privProps['worlds.steam.communityNotify']['x-warning']).toBe(true);
+  });
+
+  it('前端 client.js 正确识别后端 QrLoginStatus 的 pending / scanned / timeout / authenticated / error 状态', () => {
+    const clientSrc = readFileSync(join(process.cwd(), 'src', 'webui', 'client.js'), 'utf8');
+    expect(clientSrc).toContain("qr.status === 'pending'");
+    expect(clientSrc).toContain("qr.status === 'scanned'");
+    expect(clientSrc).toContain("qr.status === 'timeout'");
+    expect(clientSrc).toContain("qr.status === 'authenticated'");
+    expect(clientSrc).toContain("qr.status === 'error'");
   });
 });

@@ -47,6 +47,45 @@ describe('parsePlaytimes', () => {
   it('没有 apps 段时返回空表,不抛错', () => {
     expect(parsePlaytimes('"nope" { }').size).toBe(0);
   });
+
+  it('LaunchOptions 含花括号及前置同名段时仍正确解析 Steam->apps', () => {
+    const tricky = `"UserLocalConfigStore"
+{
+	"WebStorage"
+	{
+		"apps"
+		{
+			"999" { "Playtime" "1" }
+		}
+	}
+	"Software"
+	{
+		"Valve"
+		{
+			"Steam"
+			{
+				"Apps"
+				{
+					"570"
+					{
+						"LaunchOptions"		"-opt {unbalanced } \\"quoted\\""
+						"Playtime"		"120"
+						"LastPlayed"		"1750000000"
+					}
+					"730"
+					{
+						"Playtime"		"60"
+					}
+				}
+			}
+		}
+	}
+}`;
+    const times = parsePlaytimes(tricky);
+    expect(times.size).toBe(2);
+    expect(times.get('570')).toEqual({ playtime: 120, lastPlayed: 1_750_000_000_000 });
+    expect(times.get('730')).toEqual({ playtime: 60, lastPlayed: 0 });
+  });
 });
 
 describe('账号 ID 与 SteamID64', () => {
@@ -103,6 +142,37 @@ describe('readLoginUsers', () => {
     });
     // 登录名不该被解析进来
     expect(JSON.stringify(users)).not.toContain('secret-login-name');
+  });
+
+  it('支持大写 Timestamp 与账号块内嵌套子块', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'steam-login-nested-'));
+    mkdirSync(join(dir, 'config'), { recursive: true });
+    writeFileSync(
+      join(dir, 'config', 'loginusers.vdf'),
+      `"users"
+{
+	"76561198083722517"
+	{
+		"PersonaName"		"NestedUser"
+		"Nested"
+		{
+			"foo"		"bar"
+		}
+		"Timestamp"		"1792924628"
+	}
+}
+`,
+      'utf8',
+    );
+    const users = readLoginUsers(dir);
+    rmSync(dir, { recursive: true, force: true });
+    expect(users).toEqual([
+      {
+        steamId64: '76561198083722517',
+        personaName: 'NestedUser',
+        lastLogin: 1_792_924_628_000,
+      },
+    ]);
   });
 
   it('文件不存在时返回空数组', () => {

@@ -17,7 +17,8 @@
 import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { readLibraryFolders } from './steam-local.ts';
+import { isIgnoredApp } from './ignore.ts';
+import { readInstalled, readLibraryFolders } from './steam-local.ts';
 
 /** 明显不是「游戏本体」的进程,排除掉。 */
 const HELPER_EXE = /^(msedgewebview2|crashpad_handler|crashreportclient|steamerrorreporter|unitycrashhandler(32|64)?|easyanticheat.*|be(service|game).*|battleye.*|dxsetup|vcredist.*|dotnet.*|installer|unins\d*|setup)\.exe$/i;
@@ -53,9 +54,10 @@ export interface CrossCheck {
   reason: string;
 }
 
-/** 一次 PowerShell 拿注册表 + steamapps 下的进程 + 这些进程的主窗口。结果缓存 5 秒。 */
+/** 一次 PowerShell 拿注册表 + steamapps 下的进程 + 这些进程的主窗口。结果缓存 5 秒(按 steamPath 区分)。 */
 interface ScanCache {
   at: number;
+  steamPathKey: string;
   registryAppId: string;
   processes: GameProcess[];
 }
@@ -72,9 +74,10 @@ function installDirOf(exePath: string): string {
 }
 
 function scan(steamPath: string): ScanCache {
-  if (cache && Date.now() - cache.at < CACHE_MS) return cache;
+  const steamPathKey = steamPath.trim().toLowerCase();
+  if (cache && cache.steamPathKey === steamPathKey && Date.now() - cache.at < CACHE_MS) return cache;
 
-  const empty: ScanCache = { at: Date.now(), registryAppId: '', processes: [] };
+  const empty: ScanCache = { at: Date.now(), steamPathKey, registryAppId: '', processes: [] };
   if (process.platform !== 'win32' || !steamPath) {
     cache = empty;
     return empty;
@@ -131,7 +134,7 @@ function scan(steamPath: string): ScanCache {
       });
     }
 
-    cache = { at: Date.now(), registryAppId: appid === '0' ? '' : appid, processes };
+    cache = { at: Date.now(), steamPathKey, registryAppId: appid === '0' ? '' : appid, processes };
     return cache;
   } catch {
     cache = empty;
@@ -215,17 +218,24 @@ export interface CrossCheckInput {
   steamPath: string;
   /** 注册表里的 appid(调用方已经读过也可以直接给) */
   registryAppId: string;
+  /** 可选：额外的工具软件忽略名单（逗号分隔） */
+  ignoredApps?: string;
 }
 
-/** 跑一次对账。只读本机数据,不发网络请求。 */
+/** 跑一次对账。只读本机数据,不发网络请求,并自动过滤工具软件忽略名单。 */
 export function crossCheck(input: CrossCheckInput): CrossCheck {
   const scanned = scan(input.steamPath);
-  const registryAppId = input.registryAppId || scanned.registryAppId;
+  const installed = input.steamPath ? readInstalled(input.steamPath) : new Map<string, { name: string; dir: string }>();
+  const ignored = (appid: string): boolean => isIgnoredApp(appid, installed.get(appid)?.name, input.ignoredApps);
 
-  // 注册表说有游戏,就以它为准挑进程;否则看进程表里任意一款
+  const rawRegistry = input.registryAppId || scanned.registryAppId;
+  const registryAppId = rawRegistry && !ignored(rawRegistry) ? rawRegistry : '';
+  const nonIgnoredProcs = scanned.processes.filter((item) => !ignored(item.appid));
+
+  // 注册表说有游戏,就以它为准挑进程;否则看进程表里任意一款非工具游戏
   const processes = registryAppId
-    ? scanned.processes.filter((item) => item.appid === registryAppId)
-    : scanned.processes;
+    ? nonIgnoredProcs.filter((item) => item.appid === registryAppId)
+    : nonIgnoredProcs;
 
   const { verdict, windows, reason } = judge(registryAppId, processes);
   return { verdict, registryAppId, processes, windows, reason };

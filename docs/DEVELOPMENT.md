@@ -113,235 +113,85 @@
 
 ## 配置
 
-`config.json` 的 `worlds.steam`:
+`config.json` 的 `worlds.steam` 分为两组声明在 WebUI 配置页：
+- `world:steam`（基础与本地读取）：路径、账号、代理、价格地区、工具忽略名单、开退游与成就推送、降价巡检间隔。
+- `world:steam:privacy`（隐私与账号联动，高风险项标 `'x-warning': true`，**敏感项默认全部关闭**）：
+  - `screenshotReachOut: false`（本地截图读取与推送）
+  - `friendsEnabled: false`（好友在线/在玩与备注查询，同时约束纯 HTTPS 网页接口与 API key 两条路径）
+  - `cmEnabled: false`（纯 HTTPS Steam 网页接口账号同步，零 CM 长连接）
+  - `friendChatMode: 'off'`（`off` / `relay` / `auto`，`relay` 模式经纯 HTTPS 收件转述并走草稿确认门）
+  - `communityNotify: false`（好友申请、礼物、库存掉落与留言通知）
+  - `squadFriends: ''` / `friendChatAllowlist: ''`
 
-```json
-{
-  "enabled": true,
-  "steamPath": "",
-  "steamId": "",
-  "apiKey": "",
-  "timeoutMs": 12000,
-  "reachOut": true,
-  "pollSeconds": 3,
-  "friendsEnabled": false,
-  "priceCountry": "CN",
-  "proxy": "auto"
-}
-```
-
-| 字段 | 说明 |
-|---|---|
-| `steamPath` | Steam 安装目录;留空从注册表探测,改完不用重启 |
-| `steamId` | 读哪个账号的 `userdata`;留空取当前登录的 |
-| `apiKey` | 兜底字段:密钥优先读 `.env` 的 `STEAM_API_KEY`,这里留空即可 |
-| `reachOut` | 开局/换游戏时是否主动推事件 |
-| `pollSeconds` | 主动检测间隔(1–30 秒),改完要重启 World |
-| `friendsEnabled` | 是否允许查好友在线,**默认 `false`**;改完即时生效 |
-| `priceCountry` | 价格查询的地区,两位国家码,默认 `CN`;现价和史低都按这个区算 |
-| `proxy` | 网络代理:`auto`(默认,读系统代理)/ `direct` / `http://127.0.0.1:7897` |
-
-## 各工具的实现细节
-
-### 账号:昵称不用 key 也能答
-
-```
-昵称:某个昵称
-SteamID64:7656119xxxxxxxxxx
-本机最近登录:2026-10-25 18:37
-(昵称是本机 config/loginusers.vdf 里读的;在线状态、当前在玩、资料可见性、注册时间要 Steam Web API key)
-```
-
-配了 key 之后多出:当前状态(在线 / 游戏中:X)、资料可见性、真实名(若公开)、注册日期、
-国家/地区、主页链接、上次下线时间。
-
-**故意不读 `AccountName`**(`loginusers.vdf` 里那个登录名):它是登录凭据的一部分,比昵称敏感得多。
-昵称 + SteamID64 已经够回答「你知道我的 Steam 叫什么吗」。
-
-### 成就:真实缺项与稀有度
-
-数据先读 `librarycache/<appid>.json`——那里有 `nAchieved`/`nTotal` 和每条成就的名字、描述、解锁时间;
-索引 `achievement_progress.json` 只作兜底,因为**不是每款游戏都在索引里**
-(实测就有游戏不在索引里,只读索引会报 0 个,实际是 25 条里拿了 12 个)。
-
-`show_missing` 不是「列出成就定义」,而是拿本地解锁状态减去成就条目,**只列真没拿到的**,
-并按全服完成率从最稀有开始排:
-
-```
-某款游戏(1234560):11/27(41%)
-  还差 14 个,从全服最稀有的开始:
-    · 某个成就(全服 0.7%) — 成就描述……
-    · 另一个成就(全服 0.9%) — 成就描述……
-      …
-```
-
-隐藏成就不列(避免剧透);完成率来自公开接口,不需要 key,但解锁状态要。
-数字对不上时先看「差几个」与本地缓存的总数:隐藏成就和没写 apiName 的条目会被跳过。
-
-### 最近两周
-
-Steam 只提供**固定 14 天**的窗口,不能自选天数。配了 key 才有「这两周各玩了多久」;
-没配 key 会退回本地 `LastPlayed`,只能给「最后游玩日期」,并在回执里写明这一点。
-
-### 价格与历史最低价
-
-- **现价**:Steam Storefront `appdetails?cc=cn`,币种跟着地区走。**不做汇率换算**——
-  美区史低折成人民币没有意义,国区定价本来就和美区脱钩。
-- **史低**:IsThereAnyDeal `prices/v3?country=CN`,它按国家算低价,给你的就是国区史低
-  (全时段 / 近一年 / 近三月),顺带给出各商店当前最低。
-- **缓存**:`<dataDir>/steam-prices.json`,按 `appid + 地区` 分开存。现价 1 小时、史低 24 小时,
-  拉一次就存下来;`refresh: true` 强制刷新;超过 30 天的条目自动清掉。
-- **库里没有的游戏**也能查:按名字走 `storesearch` 找 appid。
-- **只给事实,不给结论**:回执里没有「建议购买」——那是模型结合上下文该说的话。
-- 免费、区域不售卖、网络失败是三种不同的回执,不会混成一句「没数据」。
-- 实时价拉不到时,用 ITAD 里那条 Steam 记录兜底,并注明「不是实时价」。
-
-> 数据来源:**价格来自 Steam Store,史低来自 [IsThereAnyDeal](https://isthereanydeal.com/)**。
-> ITAD 的条款要求署名,回执里也保留了这行。
-
-### 好友在线(默认关闭)
-
-`steam_friends` 在配置页 `friendsEnabled` 打开前**直接拒绝**,不会偷偷读好友列表。
-打开后还需要:API key、**好友列表公开**、而且**这把 key 要属于同一个账号**
-(`GetFriendList` 对 key 与账号的一致性很挑,不满足就回 401)。
-
-**已知限制**:好友列表是私密的账号一定会拿到 401,现在没有绕过的办法(Steam 没有别的公开接口)。
-回执会直说「拿不到」,不会编人名。回执只包含昵称、在线状态、在玩什么。
-
-## 申请 key
-
-### Steam Web API key
-
-打开 <https://steamcommunity.com/dev/apikey>,填个域名(随便填,比如 `localhost`),免费拿到 32 位 key。
-
-**填在哪**:控制台 → World 列表 → **Steam** 页 → 「Steam API key」面板,粘进去点保存。
-值写进部署的 `.env`(`STEAM_API_KEY=...`),**不写进 config.json**,面板只回显掩码。
-
-> 为什么不放 config.json:`config.json` 会被配置表单整体读写,也可能被备份/截图。
-> 宿主的 `storeSecret()` 把密钥落到 `.env`,和模型 key 一个待遇。
-
-### ITAD key(史低用)
-
-打开 <https://isthereanydeal.com/apps/my/>(需要登录,Steam/邮箱都行)→ **Register App** →
-App name 随便填 → 提交。页面上的 **API Keys** 就是 key,当场生成,不用等审批。
-
-> 页面上还会生成 **OAuth 的 Client ID / Client Secret**,那两个**不要填**——插件用的是 API key,
-> OAuth 走授权码 + 回跳地址,本地插件用不上。实测把 Client ID 或 Secret 当 key 用会 401/403。
-
-免费额度够用(邮箱已验证的账号每 5 分钟 1000 次请求;这个插件现价 1 小时、史低 24 小时才拉一次)。
-填在「Steam API key」面板的第二个输入框,存进 `.env` 的 `ITAD_API_KEY`。
-
-## 网络与代理
-
-**Node 的 `fetch` 不读 Windows 系统代理。** 开着 Clash 的时候浏览器飞快,插件却在直连;
-而 Steam 的域名直连国内又慢又容易挂住(表现为「等十几秒没响应」,不是 429)。
-所以 `src/http.ts` 自己处理代理:
-
-1. `proxy` 配置非 `auto`/`direct` → 直接用填的地址。
-2. `auto` → 读系统代理:注册表 `ProxyEnable/ProxyServer`,读不到再换备用命令,最后看
-   `HTTPS_PROXY/ALL_PROXY` 等环境变量。结果缓存 5 分钟。
-3. 走代理靠 undici 的 `ProxyAgent`;undici 跟着宿主应用一起来,按绝对路径动态加载。
-   加载不到就退回直连——此时 `steam_status` 会写「配了代理但走不通,实际直连」,不骗人。
-
-`steam_status` 的网络那行就是最终生效的方式。实测同一台机器:开代理后 `steam_profile`
-从 36 秒超时降到 1.2 秒。
+所有密钥与登录凭据（`STEAM_API_KEY`、`ITAD_API_KEY`、`STEAM_REFRESH_TOKEN`）均经 `storeSecret()` 原子落盘至部署 `.env`，绝不写入 `config.json`。
 
 ## 面板与浏览器端产物
 
-World 一旦在 `webUi()` 里声明 `panels`,框架就会去找 `cortico.webUiClient` 指向的浏览器端 bundle;
-缺了它,面板位置会显示「缺少面板构建产物」。
+World 在 `webUi().panels` 中声明了 **3 个按风险域隔离的页签**，由纯 ES module [src/webui/client.js](../src/webui/client.js) 直接提供（零构建依赖，全部使用宿主 `ctx.ui` 原语与 `onCommit` 规避中文 IME 组词误提交）：
 
-面板里有两个 key 输入框(Steam / ITAD),各自带状态徽标、掩码、申请链接和一句申请说明。
+| 面板 ID | 标题 | 职责与隔离范围 | 允许的 RPC 方法 |
+|---|---|---|---|
+| `apikey` | 代理与只读密钥 | 无需登录 Steam 账号：网络代理（HTTP / SOCKS5）+ 连通测速、可选 Steam Web API Key 与 ITAD Key | `status`、`save`、`clear`、`save-itad`、`clear-itad`、`proxy-save`、`proxy-test` |
+| `account` | 账号登录（高风险） | 显式告知纯 HTTPS 网页接口说明、手机 App 扫码登录 / 重连 / 登出清凭据、本机 Millennium 桥接插件检测与一键安装/卸载（高风险可选）、只读隐私开关一览 | `status`、`qr-start`、`qr-poll`、`qr-cancel`、`cm-reconnect`、`auth-logout`、`bridge-install`、`bridge-uninstall`、`bridge-status` |
+| `social` | 搭子与私聊（需登录） | 未登录时拦截；已登录后以「真名(昵称)」与 Steam 状态配色展示好友矩阵（支持手动刷新、搜索快筛、非 Steam 游戏识别），勾选固定开黑搭子与私聊白名单 | `status`、`squad-save`、`allowlist-save`、`social-save`、`friends-refresh` |
 
-本包**不打包**:`webUiClient` 直接指向手写的 `src/webui/client.js`(纯 ES module、零依赖,
-只用宿主给的 `ctx.ui` 原语)。契约:
+## 信任边界与安全防线
 
-```js
-export default { panels: { apikey: { mount(ctx) { /* ctx.ui / ctx.invoke */ } } } }
-```
-
-`panels` 的键必须和 `webUi().panels[].id` 一致。改完要重启进程再刷新页面;
-版本号变了资源 URL 也会变,浏览器不会拿旧缓存。
+- **外部来源隔离**：来自第三方的 `steam.message`（好友私聊）、`steam.squad`（搭子上线/开玩）、`steam.notification`（好友申请/礼物/留言）均标记 `origin: 'external'` 并填写 `senderKey`，与本机事件（`origin: 'internal'`）严格隔离；系统私聊模式与桥接状态经 `steam.chat_mode` 系统前缀变量与可信内部快照事件 `steam.chat_state`（`origin: 'internal'`、`tags: ['snapshot']`）传递，不混写进外部消息正文。
+- **外发私聊机械确认门与可选本机桥接**：`steam_chat_send` 标记 `barrierAfter: true`、检查 `ctx.signal?.aborted`、要求目标属于当前已知好友且命中 `friendChatAllowlist`；`relay` 模式下首次不带 `confirm_token` 仅生成单次有效草稿，必须于后续主循环轮次带回同一口令且目标与内容一致才会执行。未配置本机 Millennium 桥接插件时仅返回拟好草稿；在「账号登录（高风险）」页签主动安装并启用 Millennium 桥接后，经 `127.0.0.1` 随机端口 + 每会话随机 Bearer Token（拒绝浏览器 `Origin` 头）复用本机 Steam 既有会话发信，不建立额外 CM 连接，权限仍完全受 `friendChatMode` 与白名单控制。
+- **传递依赖构建提示**：`steam-session` 携带传递依赖 `protobufjs`，pnpm 严格模式下可能触发 `ignoredBuilds` 提示，不影响纯 JS 运行。
+- **发布前标签校验**：新增账号登录与私聊能力后，发布到公共扩展市场前请在 Cortico 仓运行 `pnpm check:extension <包目录>` 并对照 `TAGS.md` 核验 `cortico.tags`。
 
 ## 环境提示词里的占位符
 
-`src/ENV_PROMPT.md` 支持 `{{名字}}` 与 `{{名字 | 缺省文案}}`,值来自 `envPromptVars()`。
-本包只用了两个:
+`src/ENV_PROMPT.md` 使用以下 3 个占位符，均在 `envPromptVars()` 与 `promptDocs[0].vars` 中同步声明：
 
-| 占位符 | 内容 | 何时算 |
+| 占位符 | 内容 | 说明 |
 |---|---|---|
-| `steam.now` | `现在在玩 X。` | 每轮,文本缓存 60 秒 |
-| `steam.account` | `Steam 昵称:X。` | 每轮,缓存 10 分钟 |
-
-三条硬规则:
-
-1. **模板里出现、但 `envPromptVars()` 没返回的占位符,会原样留在提示词里**——模型会看到
-   `{{steam.now}}` 这种字面量。所以模板和变量必须同步改(单测里有一条就是比对这两者)。
-2. **值为空串时 `{{x}}` 会展开成空串**,容易留下「现在在玩。」这种残句。所以每个占位符都写了
-   `| 缺省文案`。
-3. **变量名要带前缀**。所有 World 的变量会合到同一张表里,`now` / `count` 这种裸名会撞车。
-
-什么时候该做占位符、什么时候不该:
-
-- 该做:每轮对话都必须知道的**短状态**(这人的昵称、现在在玩什么、亲密度、学过几条)。
-- 不该做:被问了才需要的(价格、成就明细、最近两周)——`envPromptVars()` **每轮都会跑**,
-  放重活等于给每条回复加延迟。这类用工具,按需查。
+| `steam.now` | 在玩游戏、本局时长与局内副状态 | 每轮刷新，缓存 60 秒 |
+| `steam.account` | 本机或已登录账号 Steam 昵称 | 每轮刷新，缓存 10 分钟 |
+| `steam.chat_mode` | 当前好友私聊模式与白名单状态 | 关闭时为空串，避免将规则混进外部事件正文 |
 
 ## 开发与发布
 
 ```bash
 cd <包目录>
 corepack pnpm install
+node --check src/webui/client.js
 pnpm typecheck && pnpm test
 ```
 
-在 Cortico 仓库根(`vendor/cortico`)下做发布前检查:
+在 Cortico 仓库根下做发布前检查与自描述导出：
 
 ```bash
-corepack pnpm install
-corepack pnpm describe:extension <包目录>   # 代码里的声明 → describe.json,并补进 package.json
-corepack pnpm check:extension    <包目录>   # manifest / 导出结构 / 构造 / 工具名冲突 / describe 一致性
+corepack pnpm describe:extension <包目录>
+corepack pnpm check:extension    <包目录>
 ```
-
-`check:extension` 不调 `start()`,也不验证真实服务;它只保证「装得上、声明对得上」。
-
-打包与发布:
-
-```bash
-npm pack                                   # 产出 tgz
-tar -tzf cortico-world-steam-1.0.0.tgz     # 验一遍内容清单,files 写漏了装到用户机器上就是缺文件
-npm publish --registry=https://registry.npmjs.org --access public
-```
-
-`keywords` 必须带 `cortico-world`——扩展页的市场搜索就是按 `keywords:cortico-world` 查的。
-
-上架市场要再往索引仓提一个 issue(标签、认证、收录都以那边为准):
-
-```bash
-gh issue create --repo Pal-AI-Lab/cortico-extensions \
-  --title "[tags] cortico-world-steam" --body-file request.txt
-```
-
-私有分发不必上 npm:`.tgz` 直接给用户,让人在扩展页填绝对路径;或者把解压后的目录填进去做 link。
 
 ## 目录
 
 ```
 src/
 ├── index.ts          默认导出 WorldDefinition
-├── definition.ts     id / label / defaults / create / describe
-├── config.ts         配置段类型 + 默认值
-├── settings.ts       配置组 JSON Schema + API key 面板方法(纯函数,可离线测)
-├── world.ts          轮询、推事件、webUi 声明、提示词占位符
-├── tools.ts          九个工具的实现
-├── cross-check.ts    三方对账(注册表 / 进程 / 主窗口)
-├── steam-local.ts    注册表、localconfig.vdf、appmanifest、成就、截图的读取
-├── steam-api.ts      Steam Web API 薄封装(只在配了 key 时用)
-├── price.ts          现价 / 史低 / 价格缓存(Steam Storefront + ITAD)
-├── http.ts           统一的网络出口(系统代理 / 直连)
+├── definition.ts     id / label / defaults / create / describe（14 工具 / 8 事件）
+├── config.ts         配置段类型 + 安全默认值（隐私项全关）
+├── settings.ts       双配置组 JSON Schema + 三页签隔离面板 RPC + .env 原子删键
+├── world.ts          本机轮询、纯 HTTPS 账号同步、事件推送、webUi 声明、storage 清扫、提示词占位符
+├── tools.ts          14 个工具实现（含搭子置顶、relay 草稿确认门与隐私开关拦截）
+├── cross-check.ts    三方对账（注册表 / 进程 / 主窗口）
+├── ignore.ts         内置与自定义工具软件忽略名单
+├── screenshots.ts    本地 Steam 截图库读取与新增检测
+├── sessions.ts       单次游玩会话持久化（<dataDir>/steam-sessions.json）
+├── wishlist.ts       愿望单同步与史低/降价盯梢（<dataDir>/steam-watchlist.json）
+├── steam-auth.ts     Steam WebBrowser 手机扫码登录与 JWT/Cookie 解析
+├── steam-cm.ts       Steam 纯 HTTPS 网页接口同步客户端（副状态、好友与备注、搭子、私聊收件、新增授权、通知）
+├── steam-local.ts    注册表、localconfig.vdf、appmanifest、成就、截图读取
+├── steam-api.ts      Steam Web API 薄封装
+├── price.ts          现价 / 史低 / 价格缓存（Steam Storefront + ITAD）
+├── http.ts           统一网络出口（auto / direct / HTTP / SOCKS5 代理 + 测速）
 ├── time.ts           按配置时区解析/显示时间
-├── strings.ts        面板与页面文案(zh/en)
+├── strings.ts        三页签与状态文案（zh/en，中性表述）
 ├── ENV_PROMPT.md     环境提示词模板
 ├── icon.png          扩展卡片图标
-└── webui/client.js   手写的浏览器端面板
+└── webui/client.js   三页签隔离 WebUI 客户端（apikey / account / social）
 ```
