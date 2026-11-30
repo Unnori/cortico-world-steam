@@ -108,16 +108,24 @@ export const STEAM: WorldDefinition<SteamConfigSection> = {
           zh: 'Steam 好友私聊模式（relay/auto）、白名单范围或本机发信桥接状态变更时的内部状态快照。',
           en: 'Internal snapshot emitted when Steam friend chat mode (relay/auto), allowlist scope, or local send bridge state changes.',
         },
-        trigger: 'debounce',
+        trigger: 'piggyback',
         tags: ['snapshot'],
+      },
+      {
+        type: 'steam.partner_message',
+        description: {
+          zh: '伙伴本人在 Steam 客户端发给白名单好友的私聊同步（内部来源，已排除助手回声，随下一批事件顺带投递）。',
+          en: 'Partner’s own manual message sent to a friend in Steam client (internal origin, assistant echoes excluded, piggybacked).',
+        },
+        trigger: 'piggyback',
       },
       {
         type: 'steam.message',
         description: {
-          zh: '收到 Steam 好友私聊消息（外部来源；按配置走转述确认代回或自动回复）。',
-          en: 'Incoming Steam friend private message (external origin; relay or auto mode).',
+          zh: '收到 Steam 好友私聊消息（外部来源，默认防抖合并连发消息；支持配置为 preempt 抢占等投递策略）。',
+          en: 'Incoming Steam friend private message (external origin; coalesced with debounce by default, configurable trigger mode).',
         },
-        trigger: 'flush',
+        trigger: 'debounce',
       },
       {
         type: 'steam.purchase',

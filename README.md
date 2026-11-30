@@ -34,7 +34,7 @@ Windows 下的 Steam World 扩展：零配置即可读取本机游玩状态、�
 - **好友列表、备注与开黑搭子（`steam_friends` / `steam.squad`）**：默认关闭（`friendsEnabled: false`）。自动拉取你的 Steam 好友备注按 `真名(昵称)` 展示，批量解析 Steam 商店中文游戏名，自定义快捷方式或未命中商店 ID 统一标注为 `非Steam游戏中`。已配置的开黑搭子在 `steam_friends` 中**自动置顶**并标 `[开黑搭子]`（即使离线也展示），且仅在对方未隐身时观测公开上线/开玩状态（15 分钟冷却）。
 - **私密愿望单读写与巡检（`steam_wishlist` / `steam.deal`）**：支持同步私密愿望单、直接增删愿望单及定时巡检降价/平史低（显式披露 90 款巡检上限、≥20% 折扣阈值与 ITAD 30 款批量上限）。
 - **新增游戏授权与社区通知（`steam.purchase` / `steam.notification`）**：低频比对库存新增授权；可选监听好友申请、礼物、库存掉落与社区留言（默认关闭）。
-- **好友私聊收件、历史与代发（`steam_chat_history` / `steam_chat_send` / `steam.message` / `steam.chat_state`）**：默认关闭（`friendChatMode: 'off'`）。支持通过纯 HTTPS 实时收件转述、查近期历史与生成回复草稿；私聊模式或桥接状态变更时自动通过可信内部快照事件 `steam.chat_state` 同步。
+- **好友私聊收件、历史与代发（`steam_chat_history` / `steam_chat_send` / `steam.message` / `steam.partner_message` / `steam.chat_state`）**：默认关闭（`friendChatMode: 'off'`）。热聊期自动加速至 3 秒轮询，同一好友连续拆条发言默认经 3 秒防抖合并后推送（支持配置 `debounce` / `preempt` 等投递策略）；伙伴本人在 Steam 客户端手动插话会以可信内部事件（`piggyback`）同步，并自动区分「好友」「伙伴本人」「你(助手)」三方发言。
 
 ### 3. 可选本机发私聊能力：Millennium 插件桥接（高风险 · 按需启用）
 Steam 未开放纯 HTTPS 发私聊接口；如果本机 PC Steam 已安装 **Millennium（Lua VM 版）**，可在「账号登录（高风险）」页签下方检测并**一键安装/卸载**配套插件 `cortico-steam-bridge`：
@@ -43,7 +43,7 @@ Steam 未开放纯 HTTPS 发私聊接口；如果本机 PC Steam 已安装 **Mil
 
 ---
 
-## 全部工具（14 个）与事件（9 类）
+## 全部工具（14 个）与事件（10 类）
 
 | 工具 | 作用 | 需要扫码登录 | 默认隐私开关 |
 |---|---|---|---|
@@ -62,7 +62,7 @@ Steam 未开放纯 HTTPS 发私聊接口；如果本机 PC Steam 已安装 **Mil
 | `steam_chat_send` | 拟稿或经本机 Millennium 桥接直发私聊 | 是（直发另需本机桥接） | **默认关闭**（`friendChatMode: 'off'`） |
 | `steam_status` | 查目录、账号、登录、桥接、代理与开关状态 | 否 | 开 |
 
-主动事件：`steam.activity`（开/换/退游）、`steam.achievement`（稀有成就）、`steam.screenshot`（新增截图）、`steam.purchase`（新增授权）、`steam.deal`（降价/平史低）、`steam.chat_state`（私聊模式与桥接状态内部快照）、`steam.squad`（搭子公开动态，external）、`steam.message`（好友私聊收件，external）、`steam.notification`（社区通知与掉落）。
+主动事件：`steam.activity`（开/换/退游）、`steam.achievement`（稀有成就）、`steam.screenshot`（新增截图）、`steam.purchase`（新增授权）、`steam.deal`（降价/平史低）、`steam.chat_state`（私聊模式与桥接状态内部快照）、`steam.partner_message`（伙伴本人在 Steam 客户端发给白名单好友的同步，internal/piggyback）、`steam.squad`（搭子公开动态，external）、`steam.message`（好友私聊收件，external，默认防抖合并）、`steam.notification`（社区通知与掉落）。
 
 ---
 

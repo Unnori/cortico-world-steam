@@ -79,10 +79,21 @@ export interface CmRichPresence {
   updatedAt: number;
 }
 
+export type ChatSenderRole = 'friend' | 'partner' | 'assistant';
+
 export interface CmChatRecord {
   steamId64: string;
   senderName: string;
   fromSelf: boolean;
+  /** 区分发送者角色：friend=好友，partner=伙伴本人在 Steam 客户端发出，assistant=助手经 steam_chat_send 发出。 */
+  senderRole?: ChatSenderRole;
+  message: string;
+  at: number;
+}
+
+export interface CmPartnerMessageEvent {
+  steamId64: string;
+  friendName: string;
   message: string;
   at: number;
 }
@@ -138,6 +149,8 @@ export interface SteamCmCallbacks {
   onPurchase?: (event: CmPurchaseEvent) => void;
   onSquadActivity?: (event: CmSquadEvent) => void;
   onFriendMessage?: (event: CmFriendMessageEvent) => void;
+  /** 伙伴本人在本机/手机 Steam 客户端发给好友的私聊（已排除助手自己 via steam_chat_send 发出的回声）。 */
+  onPartnerMessage?: (event: CmPartnerMessageEvent) => void;
   onNotification?: (event: CmNotificationEvent) => void;
   /** 可选：经本机 Millennium 插件桥接发出好友私聊（仍受上层私聊开关、白名单与确认门约束）。 */
   sendViaBridge?: (
@@ -440,7 +453,12 @@ interface StoreBrowseItemsApiResponse {
 const SQUAD_COOLDOWN_MS = 15 * 60_000;
 const CHAT_HISTORY_LIMIT = 30;
 const PRESENCE_POLL_MS = 30_000;
-const CHAT_POLL_MS = 15_000;
+const CHAT_POLL_ACTIVE_MS = 3_000;
+const CHAT_POLL_IDLE_MS = 10_000;
+const CHAT_ACTIVE_WINDOW_MS = 3 * 60_000;
+const BOT_SENT_TTL_MS = 10 * 60_000;
+const MAX_BOT_SENT_RECORDS = 80;
+const MAX_ASSISTANT_MSG_KEYS = 500;
 const NOTIFY_POLL_MS = 60_000;
 const OWNED_CHECK_MS = 5 * 60_000;
 const FRIENDS_LIST_REFRESH_MS = 5 * 60_000;
@@ -449,6 +467,24 @@ const APP_NAME_TTL_MS = 24 * 60 * 60_000;
 const APP_NAME_MISS_TTL_MS = 30 * 60_000;
 const LINK_DETAILS_BATCH_SIZE = 50;
 const STORE_BROWSE_BATCH_SIZE = 80;
+
+/** 归一化私聊正文用于助手回声指纹比对（容忍 Steam 折叠换行/首尾空白）。 */
+export function normalizeChatText(text: string): string {
+  return text.trim().replace(/\s+/g, ' ');
+}
+
+interface BotSentFingerprint {
+  id: number;
+  steamId64: string;
+  normalized: string;
+  sentAt: number;
+  consumed: boolean;
+}
+
+interface ChatWatermark {
+  ts: number;
+  ordinal: number;
+}
 
 export class SteamCmClient {
   private generation = 0;
@@ -479,16 +515,20 @@ export class SteamCmClient {
   private notifyBaselineReady = false;
   private chatHistory = new Map<string, CmChatRecord[]>();
   private seenChatKeys = new Set<string>();
-  private chatSessionWatermarks = new Map<string, number>();
+  private chatSessionWatermarks = new Map<string, ChatWatermark>();
   private chatPollSince = 0;
   private chatBaselineReady = false;
+  private lastChatActivityAt = 0;
+  private botSentSeq = 0;
+  private botSentFingerprints: BotSentFingerprint[] = [];
+  private assistantMsgKeys = new Set<string>();
 
   private rpLocCache = new Map<string, { at: number; map: Map<string, string> }>();
   private appNameCache = new Map<string, { at: number; name: string }>();
 
   private presenceTimer: ReturnType<typeof setInterval> | null = null;
   private presencePollPromise: Promise<boolean> | null = null;
-  private chatTimer: ReturnType<typeof setInterval> | null = null;
+  private chatTimer: ReturnType<typeof setTimeout> | null = null;
   private notifyTimer: ReturnType<typeof setInterval> | null = null;
   private ownedPollTimer: ReturnType<typeof setInterval> | null = null;
   private tokenRefreshingPromise: Promise<string> | null = null;
@@ -658,15 +698,11 @@ export class SteamCmClient {
       }
     }, PRESENCE_POLL_MS);
 
-    // 2. 好友私聊收件轮询（15s，仅私聊模式开启时请求）
+    // 2. 好友私聊收件自适应轮询（热聊期 3s / 空闲 10s，仅私聊模式开启时请求）
     if (this.callbacks.isFriendChatEnabled?.()) {
       void this.pollFriendMessages(gen);
     }
-    this.chatTimer = setInterval(() => {
-      if (this.generation === gen && this.connected && this.callbacks.isFriendChatEnabled?.()) {
-        void this.pollFriendMessages(gen);
-      }
-    }, CHAT_POLL_MS);
+    this.scheduleNextChatPoll(gen);
 
     // 3. 社区通知轮询（60s，仅社区通知开关开启时请求）
     if (this.callbacks.isCommunityNotifyEnabled()) {
@@ -1046,13 +1082,87 @@ export class SteamCmClient {
     this.callbacks.onSquadActivity?.(event);
   }
 
+  /** 根据最近聊天活跃度自适应排期下一次私聊轮询（热聊期 3s，空闲 10s）。 */
+  private scheduleNextChatPoll(gen: number, immediateMs?: number): void {
+    if (this.chatTimer) {
+      clearTimeout(this.chatTimer);
+      this.chatTimer = null;
+    }
+    if (this.generation !== gen || !this.connected) return;
+    const isHot = this.lastChatActivityAt > 0 && Date.now() - this.lastChatActivityAt < CHAT_ACTIVE_WINDOW_MS;
+    const delay = immediateMs ?? (isHot ? CHAT_POLL_ACTIVE_MS : CHAT_POLL_IDLE_MS);
+    this.chatTimer = setTimeout(() => {
+      this.chatTimer = null;
+      if (this.generation !== gen || !this.connected) return;
+      if (!this.callbacks.isFriendChatEnabled?.()) {
+        this.scheduleNextChatPoll(gen);
+        return;
+      }
+      void this.pollFriendMessages(gen).finally(() => {
+        if (this.generation === gen && this.connected) {
+          this.scheduleNextChatPoll(gen);
+        }
+      });
+    }, delay);
+  }
+
+  private pruneBotSent(now = Date.now()): void {
+    this.botSentFingerprints = this.botSentFingerprints.filter((item) => now - item.sentAt <= BOT_SENT_TTL_MS);
+    if (this.botSentFingerprints.length > MAX_BOT_SENT_RECORDS) {
+      this.botSentFingerprints.splice(0, this.botSentFingerprints.length - MAX_BOT_SENT_RECORDS);
+    }
+  }
+
+  private rememberAssistantMsgKey(key: string): void {
+    this.assistantMsgKeys.add(key);
+    if (this.assistantMsgKeys.size > MAX_ASSISTANT_MSG_KEYS) {
+      const oldest = this.assistantMsgKeys.values().next().value;
+      if (oldest) this.assistantMsgKeys.delete(oldest);
+    }
+  }
+
+  /**
+   * 判定一条来自当前账号（accId === selfAccId）的 Steam 私聊是助手通过 steam_chat_send 发出的，
+   * 还是伙伴本人在 Steam 客户端手动输入的。
+   * consume=true（轮询消费）时会消耗一次指纹，防止同名短句被重复归为助手。
+   */
+  classifySelfMessage(
+    steamId64: string,
+    text: string,
+    tsSec: number,
+    ordinal: number,
+    opts: { consume?: boolean } = {},
+  ): 'assistant' | 'partner' {
+    const msgKey = `${steamId64}:${tsSec}:${ordinal}`;
+    if (this.assistantMsgKeys.has(msgKey)) return 'assistant';
+    const now = Date.now();
+    this.pruneBotSent(now);
+    const norm = normalizeChatText(text);
+    const atMs = tsSec > 0 ? tsSec * 1000 : now;
+    const hit = this.botSentFingerprints.find(
+      (fp) =>
+        fp.steamId64 === steamId64 &&
+        fp.normalized === norm &&
+        (!opts.consume || !fp.consumed) &&
+        Math.abs(atMs - fp.sentAt) <= 3 * 60_000,
+    );
+    if (hit) {
+      if (opts.consume) {
+        hit.consumed = true;
+        if (tsSec > 0) this.rememberAssistantMsgKey(msgKey);
+      }
+      return 'assistant';
+    }
+    return 'partner';
+  }
+
   /** 纯 HTTPS 轮询好友私聊新消息（首次只建水位线，绝不把老聊天当新消息播报）。 */
   private async pollFriendMessages(gen: number): Promise<void> {
     if (this.chatPolling || this.generation !== gen || !this.steamId64) return;
     this.chatPolling = true;
     try {
       const sinceParam = this.chatBaselineReady && this.chatPollSince > 0
-        ? `&lastmessage_since=${this.chatPollSince}`
+        ? `&lastmessage_since=${Math.max(0, this.chatPollSince - 2)}`
         : '';
       const data = await this.steamWebGet<ActiveMessageSessionsApiResponse>(
         gen,
@@ -1069,7 +1179,7 @@ export class SteamCmClient {
           const sid64 = accountIdToSteamId64(s.accountid_friend ?? 0);
           const lastMsg = Number(s.last_message ?? 0);
           if (sid64 && lastMsg > 0) {
-            this.chatSessionWatermarks.set(sid64, lastMsg);
+            this.chatSessionWatermarks.set(sid64, { ts: lastMsg, ordinal: Number.MAX_SAFE_INTEGER });
             if (lastMsg > maxTs) maxTs = lastMsg;
           }
         }
@@ -1080,47 +1190,79 @@ export class SteamCmClient {
 
       const selfAccId = steamId64ToAccountId(this.steamId64);
       let nextSince = this.chatPollSince;
+      let sawAnyNew = false;
       for (const s of sessions) {
         if (this.generation !== gen) return;
         const sid64 = accountIdToSteamId64(s.accountid_friend ?? 0);
         const lastMsg = Number(s.last_message ?? 0);
         if (!sid64 || lastMsg <= 0) continue;
-        const prevWatermark = this.chatSessionWatermarks.get(sid64) ?? this.chatPollSince;
-        if (lastMsg <= prevWatermark) continue;
-
-        this.chatSessionWatermarks.set(sid64, lastMsg);
-        if (lastMsg > nextSince) nextSince = lastMsg;
+        const prevWm = this.chatSessionWatermarks.get(sid64) ?? { ts: this.chatPollSince, ordinal: Number.MAX_SAFE_INTEGER };
+        // 同秒多条消息（ordinal 递增）可能保持相同 last_message，热聊期放宽 >= 判断并靠 seenChatKeys 严格去重
+        if (lastMsg < prevWm.ts) continue;
+        if (lastMsg === prevWm.ts && prevWm.ordinal === Number.MAX_SAFE_INTEGER) continue;
 
         const hist = await this.steamWebGet<RecentMessagesApiResponse>(
           gen,
           (tok) =>
-            `https://api.steampowered.com/IFriendMessagesService/GetRecentMessages/v1/?access_token=${encodeURIComponent(tok)}&steamid1=${encodeURIComponent(this.steamId64)}&steamid2=${encodeURIComponent(sid64)}&count=10&rtime32_start_time=${Math.max(0, prevWatermark)}`,
+            `https://api.steampowered.com/IFriendMessagesService/GetRecentMessages/v1/?access_token=${encodeURIComponent(tok)}&steamid1=${encodeURIComponent(this.steamId64)}&steamid2=${encodeURIComponent(sid64)}&count=20&rtime32_start_time=${Math.max(0, prevWm.ts - 2)}`,
           10_000,
         );
         if (this.generation !== gen) return;
         const msgs = [...(hist?.response?.messages ?? [])].sort(
           (a, b) => Number(a.timestamp ?? 0) - Number(b.timestamp ?? 0) || Number(a.ordinal ?? 0) - Number(b.ordinal ?? 0),
         );
+
+        let maxTs = prevWm.ts;
+        let maxOrd = prevWm.ordinal;
         for (const m of msgs) {
           const ts = Number(m.timestamp ?? 0);
+          const ord = Number(m.ordinal ?? 0);
           const text = (m.message ?? '').trim();
-          if (!text || ts <= prevWatermark) continue;
+          if (!text || ts <= 0) continue;
+          if (ts < prevWm.ts || (ts === prevWm.ts && ord <= prevWm.ordinal)) continue;
+          if (ts > maxTs || (ts === maxTs && ord > maxOrd)) {
+            maxTs = ts;
+            maxOrd = ord;
+          }
           const accId = Number(m.accountid ?? 0);
-          const at = ts > 0 ? ts * 1000 : Date.now();
+          const at = ts * 1000;
+          const dedupeKey = `${sid64}:${accId}:${ts}:${ord}:${text.slice(0, 48)}`;
+          if (this.seenChatKeys.has(dedupeKey)) continue;
+          this.rememberSeenChatKey(dedupeKey);
+          sawAnyNew = true;
+
           if (accId === selfAccId) {
+            const role = this.classifySelfMessage(sid64, text, ts, ord, { consume: true });
+            const hitFriend = this.friends.get(sid64);
+            const friendName = hitFriend ? formatFriendDisplayName(hitFriend) : sid64;
+            if (role === 'assistant') {
+              // 助手刚通过 steam_chat_send 发出的回声：只做历史标签归档，不伪装成伙伴发言再次推送
+              continue;
+            }
             this.appendChatHistory({
               steamId64: sid64,
-              senderName: this.personaName || '伙伴',
+              senderName: '伙伴本人',
               fromSelf: true,
+              senderRole: 'partner',
               message: text,
               at,
             });
+            this.callbacks.onPartnerMessage?.({ steamId64: sid64, friendName, message: text, at });
           } else {
-            this.ingestIncomingFriendMessage(sid64, text, at, Number(m.ordinal ?? 0));
+            this.ingestIncomingFriendMessage(sid64, text, at, ord);
           }
         }
+        if (lastMsg > maxTs) {
+          maxTs = lastMsg;
+          maxOrd = -1;
+        }
+        this.chatSessionWatermarks.set(sid64, { ts: maxTs, ordinal: maxOrd });
+        if (maxTs > nextSince) nextSince = maxTs;
       }
       this.chatPollSince = nextSince;
+      if (sawAnyNew) {
+        this.lastChatActivityAt = Date.now();
+      }
     } finally {
       this.chatPolling = false;
     }
@@ -1205,18 +1347,22 @@ export class SteamCmClient {
     }
   }
 
-  /** 去重并分发收到的好友私聊消息。 */
-  private ingestIncomingFriendMessage(sid64: string, text: string, at: number, ordinal: number): void {
-    const key = `${sid64}:${Math.floor(at / 1000)}:${ordinal}:${text.slice(0, 48)}`;
-    if (this.seenChatKeys.has(key)) return;
+  private rememberSeenChatKey(key: string): void {
     this.seenChatKeys.add(key);
     if (this.seenChatKeys.size > 500) {
       const oldest = this.seenChatKeys.values().next().value;
       if (oldest) this.seenChatKeys.delete(oldest);
     }
+  }
+
+  /** 分发收到的好友私聊消息并记入本地缓存。 */
+  private ingestIncomingFriendMessage(sid64: string, text: string, at: number, ordinal: number): void {
+    const key = `${sid64}:in:${Math.floor(at / 1000)}:${ordinal}:${text.slice(0, 48)}`;
+    if (this.seenChatKeys.has(key)) return;
+    this.rememberSeenChatKey(key);
     const hitFriend = this.friends.get(sid64);
     const senderName = hitFriend ? formatFriendDisplayName(hitFriend) : sid64;
-    this.appendChatHistory({ steamId64: sid64, senderName, fromSelf: false, message: text, at });
+    this.appendChatHistory({ steamId64: sid64, senderName, fromSelf: false, senderRole: 'friend', message: text, at });
     this.callbacks.onFriendMessage?.({ steamId64: sid64, senderName, message: text, at });
   }
 
@@ -1242,17 +1388,36 @@ export class SteamCmClient {
     if (!resolved.ok) return resolved;
 
     if (this.callbacks.sendViaBridge) {
+      // 发送前先预登记助手指纹，防止轮询在桥接回执返回前的极短窗口里把助手回声误判成伙伴本人发言
+      const fp: BotSentFingerprint = {
+        id: ++this.botSentSeq,
+        steamId64: resolved.friend.steamId64,
+        normalized: normalizeChatText(text),
+        sentAt: Date.now(),
+        consumed: false,
+      };
+      this.botSentFingerprints.push(fp);
+      this.pruneBotSent();
+
       const bridgeRes = await this.callbacks.sendViaBridge(resolved.friend.steamId64, text, this.steamId64);
       if (bridgeRes.ok) {
+        const now = Date.now();
+        fp.sentAt = now;
+        this.lastChatActivityAt = now;
         this.appendChatHistory({
           steamId64: resolved.friend.steamId64,
-          senderName: this.personaName || '伙伴',
+          senderName: '你(助手)',
           fromSelf: true,
+          senderRole: 'assistant',
           message: text,
-          at: Date.now(),
+          at: now,
         });
+        // 刚发完私聊切入热聊轮询（3s），更快拿到对方回复
+        this.scheduleNextChatPoll(this.generation, CHAT_POLL_ACTIVE_MS);
         return { ok: true, friend: resolved.friend };
       }
+      // 发送失败撤销预登记指纹
+      this.botSentFingerprints = this.botSentFingerprints.filter((item) => item.id !== fp.id);
       return {
         ok: false,
         error: `${bridgeRes.error} 回复草稿（发给 ${formatFriendDisplayName(resolved.friend)}）：${text}`,
@@ -1265,7 +1430,7 @@ export class SteamCmClient {
     };
   }
 
-  /** 读某位好友的最近私聊记录（纯 HTTPS `IFriendMessagesService/GetRecentMessages/v1/`）。 */
+  /** 读某位好友的最近私聊记录（纯 HTTPS `IFriendMessagesService/GetRecentMessages/v1/`，区分好友/伙伴本人/助手）。 */
   async getFriendChatHistory(target: string, limit = 10): Promise<{ ok: true; friend: CmFriendInfo; records: CmChatRecord[] } | { ok: false; error: string }> {
     const resolved = this.resolveFriend(target);
     if (!resolved.ok) return resolved;
@@ -1287,12 +1452,25 @@ export class SteamCmClient {
         .filter((m) => (m.message ?? '').trim())
         .map((m) => {
           const fromSelf = Number(m.accountid ?? 0) === selfAccId;
+          const ts = Number(m.timestamp ?? 0);
+          const ord = Number(m.ordinal ?? 0);
+          const text = (m.message ?? '').trim();
+          const role: ChatSenderRole = fromSelf
+            ? this.classifySelfMessage(sid64, text, ts, ord, { consume: false })
+            : 'friend';
+          const senderName =
+            role === 'assistant'
+              ? '你(助手)'
+              : role === 'partner'
+                ? '伙伴本人'
+                : formatFriendDisplayName(resolved.friend);
           return {
             steamId64: sid64,
-            senderName: fromSelf ? this.personaName || '伙伴' : formatFriendDisplayName(resolved.friend),
+            senderName,
             fromSelf,
-            message: (m.message ?? '').trim(),
-            at: m.timestamp ? Number(m.timestamp) * 1000 : Date.now(),
+            senderRole: role,
+            message: text,
+            at: ts > 0 ? ts * 1000 : Date.now(),
           };
         })
         .sort((a, b) => a.at - b.at)
@@ -1306,7 +1484,7 @@ export class SteamCmClient {
   stop(): void {
     this.generation += 1;
     if (this.presenceTimer) clearInterval(this.presenceTimer);
-    if (this.chatTimer) clearInterval(this.chatTimer);
+    if (this.chatTimer) clearTimeout(this.chatTimer);
     if (this.notifyTimer) clearInterval(this.notifyTimer);
     if (this.ownedPollTimer) clearInterval(this.ownedPollTimer);
     this.presenceTimer = null;
@@ -1337,6 +1515,9 @@ export class SteamCmClient {
     this.chatSessionWatermarks.clear();
     this.chatPollSince = 0;
     this.chatBaselineReady = false;
+    this.lastChatActivityAt = 0;
+    this.botSentFingerprints = [];
+    this.assistantMsgKeys.clear();
     this.tokenRefreshingPromise = null;
     this.presencePolling = false;
     this.chatPolling = false;

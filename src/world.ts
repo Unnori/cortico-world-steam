@@ -7,7 +7,11 @@ import { fileURLToPath } from 'node:url';
 import type { BlobInput, StoragePart, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { Language } from 'cortico/core/language.ts';
 import { candidateAppIds, newUnlocks, readItems, snapshotOf, type AchievementSnapshot } from './achievements.ts';
-import type { SteamConfigSection } from './config.ts';
+import {
+  DEFAULT_FRIEND_CHAT_DEBOUNCE_SECONDS,
+  resolveFriendChatTrigger,
+  type SteamConfigSection,
+} from './config.ts';
 import { crossCheck, hasProcessFor, resetScanCache } from './cross-check.ts';
 import { configuredProxy, currentProxy, setProxy } from './http.ts';
 import { isIgnoredApp } from './ignore.ts';
@@ -61,6 +65,15 @@ export class SteamWorld implements World {
   private ticking = false;
   private checkingDeals = false;
   private lastDeliveredChatMode = '';
+  private pendingFriendBursts = new Map<
+    string,
+    {
+      senderName: string;
+      items: Array<{ message: string; at: number }>;
+      firstAt: number;
+      timer: ReturnType<typeof setTimeout> | null;
+    }
+  >();
   private achievementBaseline = new Map<string, AchievementSnapshot>();
 
   private readonly sessions: SessionStore;
@@ -105,6 +118,7 @@ export class SteamWorld implements World {
       onPurchase: (ev) => this.handlePurchase(ev.apps),
       onSquadActivity: (ev) => this.handleSquadActivity(ev),
       onFriendMessage: (ev) => this.handleFriendMessage(ev),
+      onPartnerMessage: (ev) => this.handlePartnerMessage(ev),
       onNotification: (ev) => this.handleNotification(ev),
       sendViaBridge: (steamId64, message, selfSteamId64) =>
         this.bridge.sendFriendMessage(steamId64, message, selfSteamId64),
@@ -366,6 +380,10 @@ export class SteamWorld implements World {
     this.qrAuth.cancel();
     this.cm.stop();
     await this.bridge.stop();
+    for (const burst of this.pendingFriendBursts.values()) {
+      if (burst.timer) clearTimeout(burst.timer);
+    }
+    this.pendingFriendBursts.clear();
     this.lastDeliveredChatMode = '';
     this.host = null;
   }
@@ -888,21 +906,99 @@ export class SteamWorld implements World {
     );
   }
 
+  private friendChatDebounceMs(): number {
+    const raw = this.cfg.friendChatDebounceSeconds;
+    const sec =
+      typeof raw === 'number' && Number.isFinite(raw)
+        ? Math.min(15, Math.max(0, raw))
+        : DEFAULT_FRIEND_CHAT_DEBOUNCE_SECONDS;
+    return Math.round(sec * 1000);
+  }
+
+  private isAllowedChatFriend(steamId64: string, fallbackName: string): boolean {
+    const allowlist = parseTargetList(this.cfg.friendChatAllowlist);
+    if (allowlist.length === 0) return true;
+    const hitFriend = this.cm.getFriendsList().find((f) => f.steamId64 === steamId64);
+    const target = hitFriend ?? { steamId64, name: fallbackName };
+    return matchesFriendTarget(target, allowlist);
+  }
+
+  /**
+   * 伙伴本人在本机/手机 Steam 发给好友的消息（已排除助手自己发出的回声）：
+   * 以可信 internal + piggyback 顺带同步进上下文，不单独唤醒助手，但保证后续好友回复到达时上下文连贯不错位。
+   */
+  private handlePartnerMessage(ev: { steamId64: string; friendName: string; message: string; at: number }): void {
+    const host = this.host;
+    if (!host) return;
+    const mode = this.cfg.friendChatMode ?? 'off';
+    if (mode !== 'relay' && mode !== 'auto') return;
+    if (!this.isAllowedChatFriend(ev.steamId64, ev.friendName)) return;
+
+    // 若该好友此前有尚未发出的防抖缓冲消息，先冲刷出去，保证严格按时间顺序不倒挂
+    if (this.pendingFriendBursts.has(ev.steamId64)) {
+      this.flushFriendBurst(ev.steamId64);
+    }
+
+    const body = `[伙伴本人在Steam发给 ${ev.friendName}(${ev.steamId64})] ${ev.message}`;
+    host.pushDeferred?.(
+      {
+        type: 'steam.partner_message',
+        origin: 'internal',
+        senderKey: 'steam.self',
+        render: () => body,
+      },
+      { trigger: 'piggyback' },
+    );
+  }
+
   private handleFriendMessage(ev: { steamId64: string; senderName: string; message: string; at: number }): void {
     const host = this.host;
     if (!host) return;
     const mode = this.cfg.friendChatMode ?? 'off';
     if (mode !== 'relay' && mode !== 'auto') return;
+    if (!this.isAllowedChatFriend(ev.steamId64, ev.senderName)) return;
 
-    const allowlist = parseTargetList(this.cfg.friendChatAllowlist);
-    if (allowlist.length > 0) {
-      const hitFriend = this.cm.getFriendsList().find((f) => f.steamId64 === ev.steamId64);
-      const target = hitFriend ?? { steamId64: ev.steamId64, name: ev.senderName };
-      if (!matchesFriendTarget(target, allowlist)) return;
+    const now = this.nowMs();
+    const existing = this.pendingFriendBursts.get(ev.steamId64);
+    const burst = existing ?? {
+      senderName: ev.senderName,
+      items: [],
+      firstAt: now,
+      timer: null,
+    };
+    burst.senderName = ev.senderName;
+    burst.items.push({ message: ev.message, at: ev.at });
+    this.pendingFriendBursts.set(ev.steamId64, burst);
+
+    const debounceMs = this.friendChatDebounceMs();
+    if (debounceMs <= 0) {
+      this.flushFriendBurst(ev.steamId64);
+      return;
     }
 
+    if (burst.timer) clearTimeout(burst.timer);
+    const maxWaitMs = Math.min(10_000, Math.max(debounceMs, Math.round(debounceMs * 2.5)));
+    const delay = Math.max(0, Math.min(debounceMs, burst.firstAt + maxWaitMs - now));
+    if (delay <= 0) {
+      this.flushFriendBurst(ev.steamId64);
+      return;
+    }
+    burst.timer = setTimeout(() => this.flushFriendBurst(ev.steamId64), delay);
+  }
+
+  private flushFriendBurst(steamId64: string): void {
+    const burst = this.pendingFriendBursts.get(steamId64);
+    if (!burst) return;
+    if (burst.timer) clearTimeout(burst.timer);
+    this.pendingFriendBursts.delete(steamId64);
+
+    const host = this.host;
+    if (!host || burst.items.length === 0) return;
+    const mode = this.cfg.friendChatMode ?? 'off';
+    if (mode !== 'relay' && mode !== 'auto') return;
+
     // 热改 friendChatMode / 白名单 / Millennium 桥接上线后，系统前缀不会自动重建；
-    // 先附带一条可信内部状态快照（origin: 'internal'），再紧跟外部私聊正文（origin: 'external'），
+    // 先附带一条可信内部状态快照（origin: 'internal', trigger: 'piggyback'），再紧跟外部私聊正文（origin: 'external'），
     // 既保证模型实时知晓当前 auto/relay 与桥接状态，又严格保持内外信任边界分离。
     const chatState = this.promptChatMode();
     if (chatState && chatState !== this.lastDeliveredChatMode) {
@@ -915,20 +1011,24 @@ export class SteamWorld implements World {
           tags: ['snapshot'],
           render: () => `[Steam 私聊当前状态] ${chatState}`,
         },
-        { trigger: 'debounce' },
+        { trigger: 'piggyback' },
       );
     }
 
     // 外部事件正文只放外人原话与发件人标识，不混写系统规则（模式状态由上方 internal 事件与系统前缀承载）
-    const body = `[Steam私聊] ${ev.senderName}(${ev.steamId64}): ${ev.message}`;
+    const body =
+      burst.items.length === 1
+        ? `[Steam私聊] ${burst.senderName}(${steamId64}): ${burst.items[0].message}`
+        : `[Steam私聊] ${burst.senderName}(${steamId64})（连发 ${burst.items.length} 条）:\n${burst.items.map((x) => `- ${x.message}`).join('\n')}`;
+    const trigger = resolveFriendChatTrigger(this.cfg.friendChatTrigger);
     host.pushDeferred?.(
       {
         type: 'steam.message',
         origin: 'external',
-        senderKey: `steam.friend.${ev.steamId64}`,
+        senderKey: `steam.friend.${steamId64}`,
         render: () => body,
       },
-      { trigger: 'flush' },
+      { trigger },
     );
   }
 

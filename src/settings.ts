@@ -629,6 +629,26 @@ export function steamConfigGroups(language: Language = 'zh'): ConfigGroup[] {
           'x-warning': true,
           'x-hot': true,
         }),
+        'worlds.steam.friendChatTrigger': {
+          type: 'string',
+          title: en ? 'Incoming chat delivery strategy' : '好友私聊入站投递策略',
+          description: en
+            ? 'debounce = batch with WakeBus (default); preempt = cancel un-emitted in-flight thinking when a new message arrives; flush = deliver immediately after local merge; interrupt = hard interrupt; piggyback = ride on next event.'
+            : 'debounce=合并防抖投递（默认，防连发排队）；preempt=抢占尚未开口的在途思考并合并新消息重答；flush=本地合并后立刻投递；interrupt=硬打断当前轮；piggyback=随下一批事件顺带投递。',
+          enum: ['debounce', 'preempt', 'flush', 'interrupt', 'piggyback'],
+          'x-hot': true,
+        },
+        'worlds.steam.friendChatDebounceSeconds': {
+          type: 'integer',
+          title: en ? 'Burst merge window' : '好友连发消息合并防抖窗口',
+          description: en
+            ? 'Seconds to wait for consecutive lines from the same friend before merging into one event (0–15, default 3; 0 disables extra merge).'
+            : '同一好友连续拆条发言时的安静等待秒数（0–15 秒，默认 3 秒；设 0 关闭额外合并）。配合 preempt 也可先合并完一句再抢占。',
+          minimum: 0,
+          maximum: 15,
+          'x-suffix': 's',
+          'x-hot': true,
+        },
         'worlds.steam.friendChatAllowlist': {
           type: 'string',
           title: en ? 'Friend chat allowlist' : '好友私聊白名单',

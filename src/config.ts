@@ -1,6 +1,19 @@
 /** 好友私聊模式:off=关闭(默认),relay=转述给伙伴经确认后代回,auto=自动回复。 */
 export type FriendChatMode = 'off' | 'relay' | 'auto';
 
+/** 好友私聊入站投递触发策略（对齐 Cortico TriggerMode）。 */
+export type FriendChatTrigger = 'debounce' | 'flush' | 'preempt' | 'interrupt' | 'piggyback';
+
+export const DEFAULT_FRIEND_CHAT_TRIGGER: FriendChatTrigger = 'debounce';
+export const DEFAULT_FRIEND_CHAT_DEBOUNCE_SECONDS = 3;
+
+export function resolveFriendChatTrigger(raw: unknown): FriendChatTrigger {
+  if (raw === 'debounce' || raw === 'flush' || raw === 'preempt' || raw === 'interrupt' || raw === 'piggyback') {
+    return raw;
+  }
+  return DEFAULT_FRIEND_CHAT_TRIGGER;
+}
+
 /** 默认配置;`enabled` 由部署的 worlds.steam.enabled 决定;隐私与账号联动开关默认全关。 */
 export const STEAM_DEFAULTS = {
   enabled: false,
@@ -39,6 +52,10 @@ export const STEAM_DEFAULTS = {
   squadFriends: '',
   /** 好友私聊模式:off(默认关闭) / relay(转述并经伙伴确认后代回) / auto(自动回复,高风险) */
   friendChatMode: 'off' as FriendChatMode,
+  /** 好友私聊入站投递策略:debounce(默认防抖合并) / preempt(抢占尚未输出的回复) / flush / interrupt / piggyback */
+  friendChatTrigger: DEFAULT_FRIEND_CHAT_TRIGGER as FriendChatTrigger,
+  /** 同一好友连发消息合并防抖窗口(秒),0–15,默认 3 */
+  friendChatDebounceSeconds: DEFAULT_FRIEND_CHAT_DEBOUNCE_SECONDS,
   /** 好友私聊白名单(留空=受模式与确认门约束;填写后仅收发白名单内好友) */
   friendChatAllowlist: '',
   /** Steam 社区通知(好友申请、礼物、库存掉落、留言;隐私开关,默认关闭) */
@@ -70,6 +87,8 @@ export interface SteamConfigSection {
   purchaseReachOut?: boolean;
   squadFriends?: string;
   friendChatMode?: FriendChatMode;
+  friendChatTrigger?: FriendChatTrigger;
+  friendChatDebounceSeconds?: number;
   friendChatAllowlist?: string;
   communityNotify?: boolean;
   dealWatchEnabled?: boolean;

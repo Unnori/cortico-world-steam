@@ -21,6 +21,7 @@ import {
   inspectRefreshToken,
 } from '../src/steam-auth.ts';
 import {
+  SteamCmClient,
   accountIdToSteamId64,
   detectSquadTransition,
   diffNewLicensePackages,
@@ -676,5 +677,83 @@ describe('Millennium 本机桥接插件与受鉴权回环服务 (millennium-brid
     } finally {
       await bridge.stop();
     }
+  });
+
+  it('三方发言角色区分：助手经 steam_chat_send 发出的消息与伙伴本人手动发出的消息绝不混淆', async () => {
+    const cm = new SteamCmClient('', {
+      getIgnoredApps: () => '',
+      getSquadFriends: () => '',
+      isRichPresenceEnabled: () => false,
+      isPurchaseEnabled: () => false,
+      isCommunityNotifyEnabled: () => false,
+      sendViaBridge: async () => ({ ok: true as const }),
+    });
+    const friendSid = '76561199073329632';
+    const internal = cm as unknown as {
+      connected: boolean;
+      steamId64: string;
+      friends: Map<string, { steamId64: string; name: string; nickname: string; stateCode: number; state: string; gameAppId: string; gameName: string; richPresence: string }>;
+    };
+    internal.connected = true;
+    internal.steamId64 = '76561198083722517';
+    internal.friends.set(friendSid, {
+      steamId64: friendSid,
+      name: '舒浅SANAY',
+      nickname: '小舒',
+      stateCode: 1,
+      state: '在线',
+      gameAppId: '',
+      gameName: '',
+      richPresence: '',
+    });
+
+    // 1. 助手经桥接发出「在呢」
+    const sendRes = await cm.sendFriendMessage(friendSid, '在呢');
+    expect(sendRes.ok).toBe(true);
+
+    const ts1 = Math.floor(Date.now() / 1000);
+    // 2. 轮询收到第一条同文回声 → 识别为 assistant 并消耗一次指纹
+    expect(cm.classifySelfMessage(friendSid, '在呢', ts1, 0, { consume: true })).toBe('assistant');
+    // 历史查询再次查同一条 (ts1, 0) → 依然保持 assistant
+    expect(cm.classifySelfMessage(friendSid, '在呢', ts1, 0, { consume: false })).toBe('assistant');
+    // 3. 伙伴本人稍后在 PC Steam 也手动发了一句相同的「在呢」 → 指纹已消耗，准确归为 partner
+    expect(cm.classifySelfMessage(friendSid, '在呢', ts1 + 5, 0, { consume: true })).toBe('partner');
+    // 4. 伙伴手动发的其他话「截个图让我看看」 → partner
+    expect(cm.classifySelfMessage(friendSid, '截个图让我看看', ts1 + 8, 0, { consume: true })).toBe('partner');
+
+    // 5. steam_chat_history 明确渲染「你(助手)」「伙伴本人」「舒浅SANAY(小舒)」三方标签
+    const mockCm = {
+      status: () => ({ connected: true }),
+      resolveFriend: () => ({
+        ok: true as const,
+        friend: { steamId64: friendSid, name: '舒浅SANAY', nickname: '小舒', stateCode: 1, state: '在线', gameAppId: '', gameName: '', richPresence: '' },
+      }),
+      getFriendChatHistory: async () => ({
+        ok: true as const,
+        friend: { steamId64: friendSid, name: '舒浅SANAY', nickname: '小舒', stateCode: 1, state: '在线', gameAppId: '', gameName: '', richPresence: '' },
+        records: [
+          { steamId64: friendSid, senderName: '你(助手)', fromSelf: true, senderRole: 'assistant' as const, message: '在呢', at: Date.now() - 3000 },
+          { steamId64: friendSid, senderName: '伙伴本人', fromSelf: true, senderRole: 'partner' as const, message: '截个图让我看看', at: Date.now() - 2000 },
+          { steamId64: friendSid, senderName: '舒浅SANAY(小舒)', fromSelf: false, senderRole: 'friend' as const, message: '关了', at: Date.now() - 1000 },
+        ],
+      }),
+    };
+    const tools = steamTools({
+      cfg: () => ({ enabled: true, steamPath: '', steamId: '', apiKey: '', timeoutMs: 3000, friendChatMode: 'auto' }),
+      timezone: 'Asia/Shanghai',
+      cm: () => mockCm as never,
+    });
+    const histTool = tools.find((t) => t.name === 'steam_chat_history')!;
+    const out = String(
+      await histTool.handler(
+        { friend: '小舒' },
+        { role: 'main', log: { debug() {}, info() {}, warn() {}, error() {}, emit() {} } } as never,
+      ),
+    );
+    expect(out).toContain('你(助手): 在呢');
+    expect(out).toContain('伙伴本人: 截个图让我看看');
+    expect(out).toContain('舒浅SANAY(小舒): 关了');
+
+    cm.stop();
   });
 });

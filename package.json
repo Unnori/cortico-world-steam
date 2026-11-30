@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-steam",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "description": "接入本机与可选纯 HTTPS Steam 网页接口（零桌面冲突）：在玩与单次游玩会话、局内副状态、本地截图库、吃灰盲盒、成就稀有度、愿望单与史低降价盯梢、新增授权提醒、好友备注与开黑搭子、好友私聊（支持可选本机 Millennium 桥接直发）与手动代理。",
   "keywords": [

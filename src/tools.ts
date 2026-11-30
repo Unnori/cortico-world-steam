@@ -10,7 +10,11 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { BlobInput, ToolCallContext, ToolDef, ToolOutcome } from 'cortico/core/types.ts';
-import type { SteamConfigSection } from './config.ts';
+import {
+  DEFAULT_FRIEND_CHAT_DEBOUNCE_SECONDS,
+  resolveFriendChatTrigger,
+  type SteamConfigSection,
+} from './config.ts';
 import { crossCheck, type CrossCheck, type Verdict } from './cross-check.ts';
 import { httpStatus, setProxy } from './http.ts';
 import { isIgnoredApp } from './ignore.ts';
@@ -1522,7 +1526,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         if (res.records.length === 0) return `与 ${resLabel} 暂无近期私聊记录。`;
         const lines = [`与 ${resLabel}(${res.friend.steamId64}) 近 ${res.records.length} 条私聊:`];
         for (const r of res.records) {
-          const who = r.fromSelf ? '伙伴/已发送' : r.senderName;
+          const who = r.senderRole === 'assistant' ? '你(助手)' : r.fromSelf ? '伙伴本人' : r.senderName;
           lines.push(`- [${fmtDateTime(r.at, deps.timezone).slice(5)}] ${who}: ${r.message}`);
         }
         return lines.join('\n');
@@ -1565,6 +1569,11 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
                 : bridge.millenniumDetected
                   ? '检测到 Millennium(未安装桥接插件)'
                   : '未检测到 Millennium';
+        const chatTrigger = resolveFriendChatTrigger(cfg.friendChatTrigger);
+        const chatDebounce =
+          typeof cfg.friendChatDebounceSeconds === 'number' && Number.isFinite(cfg.friendChatDebounceSeconds)
+            ? Math.min(15, Math.max(0, Math.trunc(cfg.friendChatDebounceSeconds)))
+            : DEFAULT_FRIEND_CHAT_DEBOUNCE_SECONDS;
         const lines = [
           `目录: ${library.steamPath}`,
           `账号: ${library.steamId64 || library.accountId || '未识别'}`,
@@ -1572,7 +1581,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
           `本机发信桥接(Millennium): ${bridgeText}`,
           `代理: ${net.proxy ? `${net.mode} (${net.proxy})` : `${net.mode} (直连)`}${apiCoolSec > 0 ? ` · Steam API 暂不可达(冷却 ${apiCoolSec}s)` : ''}`,
           `API key: ${library.hasApiKey ? '已配' : '未配'} · ITAD: ${deps.itadKey?.() ? '已配' : '未配'}`,
-          `隐私开关: 截图看图=${cfg.screenshotReachOut === true ? '开' : '关'} · 查好友=${cfg.friendsEnabled === true ? '开' : '关'} · 私聊=${cfg.friendChatMode ?? 'off'}${allowlist.length > 0 ? `(白名单 ${allowlist.length} 人)` : ''} · 社区通知=${cfg.communityNotify === true ? '开' : '关'}`,
+          `隐私开关: 截图看图=${cfg.screenshotReachOut === true ? '开' : '关'} · 查好友=${cfg.friendsEnabled === true ? '开' : '关'} · 私聊=${cfg.friendChatMode ?? 'off'}${allowlist.length > 0 ? `(白名单 ${allowlist.length} 人)` : ''}[${chatTrigger}/${chatDebounce}s] · 社区通知=${cfg.communityNotify === true ? '开' : '关'}`,
           `扩展开关: 降价盯梢=${cfg.dealWatchEnabled !== false ? '开' : '关'} · 开黑搭子=${squadList.length > 0 ? `${squadList.length} 人(15分钟冷却)` : '未配'}`,
           `库: ${library.apps.length} 款（已装 ${library.apps.filter((a) => a.installed).length}） · 截图: ${[...shots.values()].reduce((s, i) => s + i.count, 0)} 张 · 会话: ${getSessions().stat()}`,
           `当前: ${nowText}`,

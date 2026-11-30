@@ -1,7 +1,7 @@
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorldHost } from 'cortico/core/types.ts';
 import { SteamWorld } from '../src/world.ts';
 
@@ -32,24 +32,28 @@ function makeFakeSteam() {
 }
 
 function makeFakeHost() {
-  const events: Array<{ type: string; text: string; origin?: string; senderKey?: string; blobs?: unknown[] }> = [];
+  const events: Array<{ type: string; text: string; origin?: string; senderKey?: string; trigger?: string; blobs?: unknown[] }> = [];
   const host = {
     modelFacts: { accepts: () => true },
-    pushDeferred: (spec: {
-      type: string;
-      origin?: string;
-      senderKey?: string;
-      render: () => string | { text: string; blobs?: unknown[] } | null;
-    }) => {
+    pushDeferred: (
+      spec: {
+        type: string;
+        origin?: string;
+        senderKey?: string;
+        render: () => string | { text: string; blobs?: unknown[] } | null;
+      },
+      opts?: { trigger?: string },
+    ) => {
       const rendered = spec.render();
       if (!rendered) return;
       if (typeof rendered === 'string') {
-        events.push({ type: spec.type, origin: spec.origin, senderKey: spec.senderKey, text: rendered });
+        events.push({ type: spec.type, origin: spec.origin, senderKey: spec.senderKey, trigger: opts?.trigger, text: rendered });
       } else {
         events.push({
           type: spec.type,
           origin: spec.origin,
           senderKey: spec.senderKey,
+          trigger: opts?.trigger,
           text: rendered.text,
           blobs: rendered.blobs,
         });
@@ -228,6 +232,7 @@ describe('SteamWorld 轮询与事件修复回归', () => {
         apiKey: '',
         timeoutMs: 3000,
         friendChatMode: 'relay',
+        friendChatDebounceSeconds: 0,
         proxy: 'direct',
       },
       'Asia/Shanghai',
@@ -426,5 +431,102 @@ describe('SteamWorld 轮询与事件修复回归', () => {
     expect(world.envPromptVars()['steam.account']).toContain('PlayerOne');
     cfg.steamPath = second.dir;
     expect(world.envPromptVars()['steam.account']).toContain('PlayerTwo');
+  });
+
+  it('好友连发消息按防抖窗口合并为单条事件，支持 preempt 策略，并按时间顺序同步伙伴真人插话', async () => {
+    vi.useFakeTimers();
+    try {
+      const { dir, accountId } = makeFakeSteam();
+      let now = 1_760_000_000_000;
+      const cfg = {
+        enabled: true,
+        steamPath: dir,
+        steamId: accountId,
+        apiKey: '',
+        timeoutMs: 3000,
+        friendChatMode: 'auto' as const,
+        friendChatTrigger: 'preempt' as const,
+        friendChatDebounceSeconds: 3,
+        friendChatAllowlist: '76561198000000001',
+        proxy: 'direct',
+      };
+      const world = new SteamWorld(
+        cfg,
+        'Asia/Shanghai',
+        () => '',
+        () => {},
+        '',
+        dir,
+        { now: () => now },
+      );
+      const { host, events } = makeFakeHost();
+      await world.start(host);
+      try {
+        const w = world as unknown as {
+          handleFriendMessage: (ev: { steamId64: string; senderName: string; message: string; at: number }) => void;
+          handlePartnerMessage: (ev: { steamId64: string; friendName: string; message: string; at: number }) => void;
+        };
+
+        // 1. 伙伴真人先在 PC Steam 给白名单好友发一句 → internal + piggyback（不单独唤醒）
+        w.handlePartnerMessage({
+          steamId64: '76561198000000001',
+          friendName: '舒浅SANAY(小舒)',
+          message: '截个图让我看看',
+          at: now,
+        });
+        // 非白名单好友的伙伴发言必须拦截
+        w.handlePartnerMessage({
+          steamId64: '76561198000000099',
+          friendName: '陌生好友',
+          message: '不该同步',
+          at: now,
+        });
+        const partnerEvs = events.filter((e) => e.type === 'steam.partner_message');
+        expect(partnerEvs).toHaveLength(1);
+        expect(partnerEvs[0].origin).toBe('internal');
+        expect(partnerEvs[0].trigger).toBe('piggyback');
+        expect(partnerEvs[0].text).toContain('伙伴本人在Steam发给 舒浅SANAY(小舒)');
+        expect(partnerEvs[0].text).toContain('截个图让我看看');
+
+        // 2. 好友在 2 秒内连发 3 条短句 → 缓冲合并，3 秒安静窗口到期前绝不碎片化推送
+        now += 1000;
+        w.handleFriendMessage({ steamId64: '76561198000000001', senderName: '舒浅SANAY(小舒)', message: '刚打完', at: now });
+        now += 1000;
+        vi.advanceTimersByTime(1000);
+        w.handleFriendMessage({ steamId64: '76561198000000001', senderName: '舒浅SANAY(小舒)', message: '已经退了', at: now });
+        now += 1000;
+        vi.advanceTimersByTime(1000);
+        w.handleFriendMessage({ steamId64: '76561198000000001', senderName: '舒浅SANAY(小舒)', message: '关了', at: now });
+
+        expect(events.filter((e) => e.type === 'steam.message')).toHaveLength(0);
+
+        // 满 3 秒安静期 → 合并为一条带 preempt 触发策略的外部事件
+        now += 3000;
+        vi.advanceTimersByTime(3000);
+        const msgEvs = events.filter((e) => e.type === 'steam.message');
+        expect(msgEvs).toHaveLength(1);
+        expect(msgEvs[0].origin).toBe('external');
+        expect(msgEvs[0].trigger).toBe('preempt');
+        expect(msgEvs[0].text).toContain('连发 3 条');
+        expect(msgEvs[0].text).toContain('- 刚打完');
+        expect(msgEvs[0].text).toContain('- 已经退了');
+        expect(msgEvs[0].text).toContain('- 关了');
+
+        // 3. 好友先发一条进入缓冲、1 秒后伙伴立刻插话 → 先冲刷好友消息再推伙伴消息，确保时间线不倒挂
+        now += 5000;
+        w.handleFriendMessage({ steamId64: '76561198000000001', senderName: '舒浅SANAY(小舒)', message: '明天打不打', at: now });
+        now += 1000;
+        w.handlePartnerMessage({ steamId64: '76561198000000001', friendName: '舒浅SANAY(小舒)', message: '打，八点见', at: now });
+        const lastTwo = events.slice(-2);
+        expect(lastTwo[0].type).toBe('steam.message');
+        expect(lastTwo[0].text).toContain('明天打不打');
+        expect(lastTwo[1].type).toBe('steam.partner_message');
+        expect(lastTwo[1].text).toContain('打，八点见');
+      } finally {
+        await world.stop();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
