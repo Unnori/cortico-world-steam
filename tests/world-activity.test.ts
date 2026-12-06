@@ -136,7 +136,7 @@ describe('SteamWorld 轮询与事件修复回归', () => {
       clock += 16_000;
       world.tick();
       expect(events).toHaveLength(1);
-      expect(events[0].text).toContain('伙伴退出了 ELDEN RING');
+      expect(events[0].text).toContain('退出了 ELDEN RING');
       expect(events[0].text).toContain('本局时长');
 
       // 后续注册表终于清零也不应再推第二次退游
@@ -485,7 +485,7 @@ describe('SteamWorld 轮询与事件修复回归', () => {
         expect(partnerEvs).toHaveLength(1);
         expect(partnerEvs[0].origin).toBe('internal');
         expect(partnerEvs[0].trigger).toBe('piggyback');
-        expect(partnerEvs[0].text).toContain('伙伴本人在Steam发给 舒浅SANAY(小舒)');
+        expect(partnerEvs[0].text).toContain('本人在Steam发给 舒浅SANAY(小舒)');
         expect(partnerEvs[0].text).toContain('截个图让我看看');
 
         // 2. 好友在 2 秒内连发 3 条短句 → 缓冲合并，3 秒安静窗口到期前绝不碎片化推送
@@ -528,5 +528,44 @@ describe('SteamWorld 轮询与事件修复回归', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('envPromptVars 与 tools 不偷读 ctx.botDir，且 StoragePart.clear 如实汇报并保护用户 locales 目录', () => {
+    const { dir, accountId } = makeFakeSteam();
+    const dataDir = mkdtempSync(join(tmpdir(), 'steam-data-iso-'));
+    dirs.push(dataDir);
+    const localesDir = join(dataDir, 'steam', 'locales');
+    mkdirSync(localesDir, { recursive: true });
+    writeFileSync(join(localesDir, 'ja.json'), JSON.stringify({ 'module.label': 'Steam JP' }), 'utf8');
+
+    const cfg = {
+      enabled: true,
+      toolset: 'minimal' as const,
+      steamPath: dir,
+      steamId: accountId,
+      apiKey: '',
+      timeoutMs: 3000,
+      proxy: 'direct',
+    };
+    const world = new SteamWorld(cfg, 'Asia/Shanghai', () => '', () => {}, '', dataDir);
+    Object.defineProperty(world, 'botDir', {
+      get() {
+        throw new Error('must not touch botDir');
+      },
+    });
+    const vars = world.envPromptVars();
+    expect(vars['steam.capabilities']).toContain('minimal');
+    expect(world.tools().map((t) => t.name)).toEqual(['steam_now']);
+
+    const ui = world.webUi('zh');
+    const pricesPart = ui.storage?.find((s) => s.key === 'steam-prices')!;
+    expect(pricesPart.clear?.()).toContain('本就为空');
+    writeFileSync(join(dataDir, 'steam-prices.json'), '{}', 'utf8');
+    expect(pricesPart.clear?.()).toContain('已清空');
+
+    const cmPart = ui.storage?.find((s) => s.key === 'steam-cm')!;
+    expect(cmPart.clear?.()).toContain('本就为空');
+    // 用户自定义翻译目录绝不被缓存清理误删
+    expect(world.webUi('ja').label).toBe('Steam JP');
   });
 });

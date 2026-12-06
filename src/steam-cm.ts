@@ -1241,7 +1241,7 @@ export class SteamCmClient {
             }
             this.appendChatHistory({
               steamId64: sid64,
-              senderName: '伙伴本人',
+              senderName: '本人',
               fromSelf: true,
               senderRole: 'partner',
               message: text,
@@ -1462,7 +1462,7 @@ export class SteamCmClient {
             role === 'assistant'
               ? '你(助手)'
               : role === 'partner'
-                ? '伙伴本人'
+                ? '本人'
                 : formatFriendDisplayName(resolved.friend);
           return {
             steamId64: sid64,

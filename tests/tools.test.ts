@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { resetApiCaches, steamTools } from '../src/tools.ts';
+import { STEAM_TOOL_DECLS, resetApiCaches, resolveActiveToolNames, steamTools } from '../src/tools.ts';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -20,28 +20,92 @@ function toolsWith(cfg: Record<string, unknown>) {
     const out = await (tool.handler as unknown as (a: Record<string, unknown>) => Promise<string | { text: string }>)(args);
     return typeof out === 'string' ? out : out.text;
   };
-  return { call, tools };
+  const callRaw = async (name: string, args: Record<string, unknown> = {}): Promise<string | { text: string; failed?: boolean }> => {
+    const tool = tools.find((item) => item.name === name)!;
+    return await (tool.handler as unknown as (a: Record<string, unknown>) => Promise<string | { text: string; failed?: boolean }>)(args);
+  };
+  return { call, callRaw, tools };
 }
 
-describe('steam_friends 的两道闸', () => {
-  it('默认配置下直接拒绝,并说明去哪打开', async () => {
-    const { call } = toolsWith({});
-    const text = await call('steam_friends');
+describe('toolset 随模块开关自动启停与兜底模式', () => {
+  it('默认 auto 模式只注册 10 个基础工具，隐藏 4 个默认关闭的隐私/联动工具', () => {
+    const { tools } = toolsWith({});
+    const names = tools.map((t) => t.name);
+    expect(names).toHaveLength(10);
+    expect(names).toContain('steam_now');
+    expect(names).not.toContain('steam_screenshots');
+    expect(names).not.toContain('steam_friends');
+    expect(names).not.toContain('steam_chat_send');
+    expect(names).not.toContain('steam_chat_history');
+  });
+
+  it('auto 模式下各隐私/联动工具随对应开关自动开启', () => {
+    expect(resolveActiveToolNames({ enabled: true, steamPath: '', steamId: '', apiKey: '', timeoutMs: 3000, screenshotReachOut: true })).toContain('steam_screenshots');
+    expect(resolveActiveToolNames({ enabled: true, steamPath: '', steamId: '', apiKey: '', timeoutMs: 3000, friendsEnabled: true })).toContain('steam_friends');
+
+    const withChat = resolveActiveToolNames({
+      enabled: true,
+      steamPath: '',
+      steamId: '',
+      apiKey: '',
+      timeoutMs: 3000,
+      friendChatMode: 'relay',
+    });
+    expect(withChat).toContain('steam_chat_send');
+    expect(withChat).toContain('steam_chat_history');
+
+    const allOn = resolveActiveToolNames({
+      enabled: true,
+      steamPath: '',
+      steamId: '',
+      apiKey: '',
+      timeoutMs: 3000,
+      screenshotReachOut: true,
+      friendsEnabled: true,
+      friendChatMode: 'auto',
+    });
+    expect(allOn).toHaveLength(14);
+  });
+
+  it('minimal 模式无论开关如何仅注册 steam_now（极省 Token）', () => {
+    const { tools } = toolsWith({
+      toolset: 'minimal',
+      screenshotReachOut: true,
+      friendsEnabled: true,
+      friendChatMode: 'auto',
+    });
+    expect(tools.map((t) => t.name)).toEqual(['steam_now']);
+  });
+
+  it('full 兜底模式即使关闭全部隐私开关也注册全部 14 个工具，且调用时由 handler 拦回', async () => {
+    const { tools, callRaw } = toolsWith({ toolset: 'full' });
+    expect(tools).toHaveLength(14);
+    const out = await callRaw('steam_friends');
+    expect(typeof out === 'object' && out.failed).toBe(true);
+    const text = typeof out === 'string' ? out : out.text;
     expect(text).toContain('未开启');
     expect(text).toContain('friendsEnabled');
   });
 
-  it('开了开关但没配 key 时,提示要 key', async () => {
-    const { call } = toolsWith({ friendsEnabled: true });
-    const text = await call('steam_friends');
-    expect(text).toContain('API key');
+  it('steam_pick 参数收敛为 mode + count 两个字段', () => {
+    const pick = STEAM_TOOL_DECLS.find((t) => t.name === 'steam_pick')!;
+    const props = Object.keys((pick.parameters as { properties: Record<string, unknown> }).properties);
+    expect(props).toEqual(['mode', 'count']);
+  });
+});
+
+describe('steam_friends 的两道闸', () => {
+  it('开了开关但没配 key 时，提示需要 key 并标 failed', async () => {
+    const { callRaw } = toolsWith({ friendsEnabled: true });
+    const out = await callRaw('steam_friends');
+    expect(typeof out === 'object' && out.failed).toBe(true);
+    expect(typeof out === 'string' ? out : out.text).toContain('API key');
   });
 });
 
 describe('工具清单与 Cortico 契约校验', () => {
-  it('14 个工具,名字都带 steam_ 前缀且不重复', () => {
-    const { tools } = toolsWith({});
-    const names = tools.map((tool) => tool.name);
+  it('STEAM_TOOL_DECLS 共 14 个工具，名字都带 steam_ 前缀且不重复', () => {
+    const names = STEAM_TOOL_DECLS.map((tool) => tool.name);
     expect(names).toHaveLength(14);
     expect(new Set(names).size).toBe(14);
     for (const name of names) expect(name.startsWith('steam_')).toBe(true);
@@ -50,8 +114,7 @@ describe('工具清单与 Cortico 契约校验', () => {
   it('每个工具都在 describe 里有一份非空 summary', async () => {
     const { STEAM } = await import('../src/definition.ts');
     const byName = new Map((STEAM.describe?.tools ?? []).map((tool) => [tool.name, tool]));
-    const { tools } = toolsWith({});
-    for (const tool of tools) {
+    for (const tool of STEAM_TOOL_DECLS) {
       const desc = byName.get(tool.name);
       expect(desc, `缺少 ${tool.name} 的 describe`).toBeTruthy();
       expect(desc?.summary, `缺少 ${tool.name} 的 summary`).toBeTruthy();

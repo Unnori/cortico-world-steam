@@ -1,0 +1,706 @@
+/*
+ * Unnori Studio · Steam World 宿主页签轻融合样式
+ *
+ * 1. 壳层 100% 追随 Cortico / Coopanion 宿主 CSS 变量（亮暗与形象主题自动适配）；
+ * 2. 所有选择器以 `.un-steam-*` 隔离，不碰 document.body，不耦合宿主内部 DOM；
+ * 3. 克制清爽：1px 细线秩序、柔和语义状态点、默认折叠低频披露，零盒中盒重嵌套。
+ */
+
+.un-steam-root {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  color: var(--ink, #1b1a1e);
+
+  --un-steam-qr-surface: rgb(255 255 255);
+
+  /* Light 语义柔和色板（仅作内容分类与 Steam 状态点缀，主操作与报错仍吃宿主变量） */
+  --un-steam-mint-fill: rgba(75, 184, 127, 0.13);
+  --un-steam-mint-text: #1c5739;
+  --un-steam-mint-dot: #2ea56a;
+  --un-steam-mint-border: rgba(75, 184, 127, 0.36);
+
+  --un-steam-sky-fill: rgba(77, 168, 201, 0.13);
+  --un-steam-sky-text: #1a4966;
+  --un-steam-sky-dot: #3a96ba;
+  --un-steam-sky-border: rgba(77, 168, 201, 0.36);
+
+  --un-steam-amber-fill: rgba(223, 164, 52, 0.14);
+  --un-steam-amber-text: #6b470c;
+  --un-steam-amber-dot: #d29426;
+  --un-steam-amber-border: rgba(223, 164, 52, 0.38);
+
+  --un-steam-slate-fill: rgba(139, 131, 161, 0.11);
+  --un-steam-slate-text: #4b465c;
+  --un-steam-slate-border: rgba(139, 131, 161, 0.3);
+
+  --un-steam-lavender-fill: rgba(142, 132, 235, 0.13);
+  --un-steam-lavender-text: #3b2e78;
+  --un-steam-lavender-border: rgba(142, 132, 235, 0.36);
+}
+
+:root[data-color-mode="dark"] .un-steam-root {
+  --un-steam-mint-fill: rgba(141, 224, 175, 0.14);
+  --un-steam-mint-text: #a5e8be;
+  --un-steam-mint-dot: #6cd69b;
+  --un-steam-mint-border: rgba(141, 224, 175, 0.34);
+
+  --un-steam-sky-fill: rgba(124, 216, 214, 0.14);
+  --un-steam-sky-text: #95dfea;
+  --un-steam-sky-dot: #6cc9db;
+  --un-steam-sky-border: rgba(124, 216, 214, 0.34);
+
+  --un-steam-amber-fill: rgba(245, 207, 122, 0.13);
+  --un-steam-amber-text: #f3d286;
+  --un-steam-amber-dot: #ebb956;
+  --un-steam-amber-border: rgba(245, 207, 122, 0.34);
+
+  --un-steam-slate-fill: rgba(176, 171, 199, 0.11);
+  --un-steam-slate-text: #b7b3c9;
+  --un-steam-slate-border: rgba(176, 171, 199, 0.26);
+
+  --un-steam-lavender-fill: rgba(179, 189, 250, 0.15);
+  --un-steam-lavender-text: #dad4ff;
+  --un-steam-lavender-border: rgba(179, 189, 250, 0.34);
+}
+
+.un-steam-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.un-steam-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: -0.15em;
+}
+
+.un-steam-btn-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.un-steam-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  padding-inline: 7px !important;
+}
+
+.un-steam-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--accent, currentColor);
+  text-decoration: none;
+}
+
+.un-steam-link:hover {
+  text-decoration: underline;
+}
+
+.un-steam-divider {
+  border: 0;
+  border-top: 1px dashed var(--line-2, rgba(128, 128, 128, 0.28));
+  margin: 10px 0;
+}
+
+/* ── 卡片单行状态 + 操作头 ── */
+.un-steam-card-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.un-steam-bar-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.un-steam-bar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.un-steam-note {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-soft, inherit);
+}
+
+/* ── 轻量折叠披露区（默认收起，消除首屏文字压力） ── */
+.un-steam-fold {
+  margin-top: 10px;
+  border-top: 1px solid var(--line, rgba(128, 128, 128, 0.2));
+  padding-top: 8px;
+}
+
+.un-steam-fold-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12px;
+  color: var(--ink-soft, inherit);
+  padding: 2px 0;
+  transition: color 0.15s ease;
+}
+
+.un-steam-fold-summary::-webkit-details-marker {
+  display: none;
+}
+
+.un-steam-fold-summary:hover {
+  color: var(--ink, inherit);
+}
+
+.un-steam-fold-icon {
+  color: var(--warn, currentColor);
+  flex-shrink: 0;
+}
+
+.un-steam-fold-label {
+  flex: 1;
+}
+
+.un-steam-fold-caret {
+  flex-shrink: 0;
+  opacity: 0.7;
+  transition: transform 0.16s ease;
+}
+
+.un-steam-fold[open] > .un-steam-fold-summary .un-steam-fold-caret {
+  transform: rotate(90deg);
+}
+
+.un-steam-fold-body {
+  padding: 8px 0 2px 2px;
+}
+
+.un-steam-fold-extra:empty {
+  display: none;
+}
+
+.un-steam-points {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.un-steam-point {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink-soft, inherit);
+}
+
+.un-steam-point-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  margin-top: 7px;
+  flex-shrink: 0;
+  background: var(--accent, currentColor);
+  opacity: 0.72;
+}
+
+.un-steam-point-dot--warn {
+  background: var(--warn, currentColor);
+  opacity: 0.85;
+}
+
+/* ── 强制前置风险确认浮层（挂于宿主 ui.drawer） ── */
+.un-steam-risk-modal {
+  gap: 12px;
+  padding: 2px 4px;
+}
+
+.un-steam-modal-intro {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-soft, inherit);
+}
+
+.un-steam-modal-intro .un-steam-fold-icon {
+  margin-top: 2px;
+}
+
+.un-steam-risk-list {
+  margin: 0;
+  padding: 10px 14px 10px 28px;
+  border-radius: 10px;
+  border: 1px solid var(--line, rgba(128, 128, 128, 0.22));
+  background: var(--sheet-2, rgba(128, 128, 128, 0.05));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.un-steam-risk-item {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink, inherit);
+}
+
+.un-steam-risk-item::marker {
+  color: var(--warn, currentColor);
+  font-weight: 600;
+}
+
+.un-steam-modal-target {
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--line-2, rgba(128, 128, 128, 0.3));
+  font-size: 12px;
+  color: var(--ink-soft, inherit);
+  word-break: break-all;
+}
+
+.un-steam-modal-ack {
+  padding-top: 2px;
+}
+
+.un-steam-modal-actions {
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* ── 二维码展示框 ── */
+.un-steam-qr-box {
+  display: none;
+  margin: 10px 0 4px;
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--line-2, rgba(128, 128, 128, 0.3));
+  background: var(--sheet-2, rgba(128, 128, 128, 0.06));
+  text-align: center;
+}
+
+.un-steam-qr-box.is-visible {
+  display: block;
+}
+
+.un-steam-qr-img {
+  width: 196px;
+  height: 196px;
+  border-radius: 8px;
+  padding: 8px;
+  background: var(--un-steam-qr-surface);
+  border: 1px solid var(--line, rgba(128, 128, 128, 0.22));
+}
+
+.un-steam-kv-wrap {
+  margin: 4px 0 0;
+}
+
+/* ── Tab 3: 搭子与私聊（重做极简交互） ── */
+.un-steam-social-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.un-steam-social-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.un-steam-context-hint {
+  font-size: 12px;
+  color: var(--ink-dim, var(--ink-soft, inherit));
+}
+
+.un-steam-social-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+}
+
+.un-steam-search {
+  flex: 1 1 200px;
+  min-width: 160px;
+}
+
+/* 实时计数分段筛选器（完全追随宿主表面与强调变量） */
+.un-steam-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  border: 1px solid var(--line, rgba(128, 128, 128, 0.22));
+  background: var(--sheet-2, rgba(128, 128, 128, 0.06));
+  flex-shrink: 0;
+}
+
+.un-steam-seg-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-soft, inherit);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.3;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.un-steam-seg-btn:hover {
+  color: var(--ink, inherit);
+}
+
+.un-steam-seg-btn[aria-selected="true"] {
+  background: var(--sheet, #ffffff);
+  color: var(--ink, inherit);
+  border-color: var(--line, rgba(128, 128, 128, 0.24));
+  font-weight: 500;
+}
+
+.un-steam-seg-count {
+  font-size: 11px;
+  color: var(--ink-dim, var(--ink-soft, inherit));
+}
+
+.un-steam-seg-btn[aria-selected="true"] .un-steam-seg-count {
+  color: var(--accent, currentColor);
+  font-weight: 600;
+}
+
+/* 细线结构化好友列表（替代宽松裸表格） */
+.un-steam-friend-list {
+  border: 1px solid var(--line, rgba(128, 128, 128, 0.22));
+  border-radius: 10px;
+  background: var(--sheet, transparent);
+  max-height: 440px;
+  overflow-y: auto;
+}
+
+.un-steam-friend-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line, rgba(128, 128, 128, 0.16));
+  transition: background-color 0.12s ease;
+}
+
+.un-steam-friend-row:last-child {
+  border-bottom: 0;
+}
+
+.un-steam-friend-row:hover {
+  background: var(--sheet-2, rgba(128, 128, 128, 0.05));
+}
+
+.un-steam-friend-row[data-selected="true"] {
+  background: color-mix(in srgb, var(--accent, #00a870) 4%, transparent);
+}
+
+.un-steam-friend-row[data-selected="true"]:hover {
+  background: color-mix(in srgb, var(--accent, #00a870) 7%, transparent);
+}
+
+.un-steam-friend-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.un-steam-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: var(--ink-dim, #8b8b8f);
+  opacity: 0.45;
+}
+
+.un-steam-dot[data-state="ingame"] {
+  background: var(--un-steam-mint-dot);
+  opacity: 1;
+}
+
+.un-steam-dot[data-state="online"] {
+  background: var(--un-steam-sky-dot);
+  opacity: 0.95;
+}
+
+.un-steam-dot[data-state="away"] {
+  background: var(--un-steam-amber-dot);
+  opacity: 0.9;
+}
+
+.un-steam-dot[data-state="manual"] {
+  background: var(--accent, currentColor);
+  opacity: 0.7;
+}
+
+.un-steam-friend-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.un-steam-friend-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.un-steam-friend-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink, inherit);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.un-steam-friend-nick {
+  font-size: 11.5px;
+  color: var(--ink-soft, inherit);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.un-steam-friend-nick::before {
+  content: '· ';
+  opacity: 0.6;
+}
+
+.un-steam-friend-tag {
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2, rgba(128, 128, 128, 0.28));
+  color: var(--ink-soft, inherit);
+  flex-shrink: 0;
+}
+
+.un-steam-friend-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.un-steam-sub-text {
+  font-size: 11.5px;
+  color: var(--ink-dim, var(--ink-soft, inherit));
+}
+
+.un-steam-sub-text[data-state="online"] {
+  color: var(--un-steam-sky-text);
+}
+
+.un-steam-sub-text[data-state="away"] {
+  color: var(--un-steam-amber-text);
+}
+
+.un-steam-game-pill {
+  padding: 1px 7px;
+  font-size: 11.5px;
+}
+
+.un-steam-state-rp {
+  font-size: 11.5px;
+  color: var(--ink-soft, inherit);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 260px;
+}
+
+/* 右侧双角色切换胶囊按钮（替代散落裸复选框） */
+.un-steam-role-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.un-steam-role-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2, rgba(128, 128, 128, 0.28));
+  background: transparent;
+  color: var(--ink-soft, inherit);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.un-steam-role-btn:hover {
+  border-color: var(--line-strong, rgba(128, 128, 128, 0.48));
+  color: var(--ink, inherit);
+}
+
+.un-steam-role-btn[data-role="squad"][aria-pressed="true"] {
+  border-color: var(--un-steam-lavender-border);
+  background: var(--un-steam-lavender-fill);
+  color: var(--un-steam-lavender-text);
+  font-weight: 500;
+}
+
+.un-steam-role-btn[data-role="allow"][aria-pressed="true"] {
+  border-color: var(--un-steam-sky-border);
+  background: var(--un-steam-sky-fill);
+  color: var(--un-steam-sky-text);
+  font-weight: 500;
+}
+
+.un-steam-role-btn[data-role="allow"][data-muted="true"][aria-pressed="true"] {
+  border-style: dashed;
+  opacity: 0.85;
+}
+
+/* 列表底栏 */
+.un-steam-list-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.un-steam-foot-left,
+.un-steam-foot-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.un-steam-summary-text {
+  font-size: 12px;
+  color: var(--ink-soft, inherit);
+  font-variant-numeric: tabular-nums;
+}
+
+.un-steam-link-btn {
+  padding: 2px 8px !important;
+  font-size: 12px !important;
+}
+
+/* ── 通用柔和语义胶囊 ── */
+.un-steam-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  border: 1px solid var(--un-steam-slate-border);
+  background: var(--un-steam-slate-fill);
+  color: var(--un-steam-slate-text);
+}
+
+.un-steam-pill[data-tone="mint"] {
+  border-color: var(--un-steam-mint-border);
+  background: var(--un-steam-mint-fill);
+  color: var(--un-steam-mint-text);
+}
+
+.un-steam-pill[data-tone="sky"] {
+  border-color: var(--un-steam-sky-border);
+  background: var(--un-steam-sky-fill);
+  color: var(--un-steam-sky-text);
+}
+
+.un-steam-pill[data-tone="amber"] {
+  border-color: var(--un-steam-amber-border);
+  background: var(--un-steam-amber-fill);
+  color: var(--un-steam-amber-text);
+}
+
+.un-steam-pill[data-tone="lavender"] {
+  border-color: var(--un-steam-lavender-border);
+  background: var(--un-steam-lavender-fill);
+  color: var(--un-steam-lavender-text);
+}
+
+.un-steam-hidden {
+  display: none !important;
+}
+
+@container (max-width: 560px) {
+  .un-steam-search {
+    flex-basis: 100%;
+  }
+
+  .un-steam-seg {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .un-steam-seg-btn {
+    flex: 1;
+    justify-content: center;
+  }
+
+  .un-steam-friend-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .un-steam-role-group {
+    justify-content: flex-end;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .un-steam-root *,
+  .un-steam-root *::before,
+  .un-steam-root *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -289,21 +289,19 @@ describe('Token 解析与 CM 纯逻辑 (steam-auth.ts & steam-cm.ts)', () => {
 });
 
 describe('环境提示词风格约束 (ENV_PROMPT.md)', () => {
-  it('使用「伙伴」与第二人称「你」，中性表述且保留不行动的自由', () => {
+  it('遵循三无原则：中性无预设称呼、保留不行动自由、精简行数与低 Token 预算', () => {
     const promptPath = fileURLToPath(new URL('../src/ENV_PROMPT.md', import.meta.url));
     const content = readFileSync(promptPath, 'utf8');
-    expect(content).toContain('伙伴');
-    expect(content).toContain('你');
     expect(content).toContain('保持沉默');
-    expect(content).not.toContain('用户');
+    expect(content).not.toContain('伙伴');
+    expect(content).not.toContain('主人');
     expect(content).not.toContain('这人');
-    expect(content).not.toContain('使用者');
     expect(content).not.toContain('桌宠');
     expect(content).not.toContain('微信');
     expect(content).not.toContain('F12');
     expect(content).not.toContain('喜加一');
     expect(content).not.toContain('工具速查');
-    expect(content.split(/\r?\n/).length).toBeLessThanOrEqual(45);
+    expect(content.split(/\r?\n/).length).toBeLessThanOrEqual(16);
   });
 });
 
@@ -367,15 +365,23 @@ describe('安全边界：私聊确认门、好友隐私开关与截图看图开�
     return { cm, sent };
   }
 
-  it('CM 已连接时 steam_friends 仍强制受 friendsEnabled 开关约束', async () => {
+  it('CM 已连接时 steam_friends 在 auto 模式默认隐藏，在 full 兜底模式仍受 friendsEnabled 开关约束', async () => {
     const { cm } = makeMockCm();
-    const toolsOff = steamTools({
+    const toolsAutoOff = steamTools({
       cfg: () => ({ enabled: true, steamPath: '', steamId: '', apiKey: '', timeoutMs: 3000, friendsEnabled: false }),
       timezone: 'Asia/Shanghai',
       cm: () => cm as never,
     });
-    const fnOff = toolsOff.find((t) => t.name === 'steam_friends')!;
+    expect(toolsAutoOff.find((t) => t.name === 'steam_friends')).toBeUndefined();
+
+    const toolsFullOff = steamTools({
+      cfg: () => ({ enabled: true, toolset: 'full', steamPath: '', steamId: '', apiKey: '', timeoutMs: 3000, friendsEnabled: false }),
+      timezone: 'Asia/Shanghai',
+      cm: () => cm as never,
+    });
+    const fnOff = toolsFullOff.find((t) => t.name === 'steam_friends')!;
     const outOff = await fnOff.handler({}, ctxOf());
+    expect(typeof outOff === 'object' && outOff.failed).toBe(true);
     expect(typeof outOff === 'string' ? outOff : outOff.text).toContain('未开启');
 
     const toolsOn = steamTools({
@@ -469,6 +475,7 @@ describe('安全边界：私聊确认门、好友隐私开关与截图看图开�
     const { cm, sent } = makeMockCm();
     const cfg: Record<string, unknown> = {
       enabled: true,
+      toolset: 'full',
       steamPath: '',
       steamId: '',
       apiKey: '',
@@ -489,7 +496,8 @@ describe('安全边界：私聊确认门、好友隐私开关与截图看图开�
     const offRes = await sendTool.handler({ friend: 'Alice', message: 'hello' }, ctxOf({ round: 1 }));
     expect(typeof offRes === 'object' && offRes.failed).toBe(true);
     const offHist = await histTool.handler({ friend: 'Alice' }, ctxOf({ round: 1 }));
-    expect(String(offHist)).toContain('已关闭');
+    expect(typeof offHist === 'object' && offHist.failed).toBe(true);
+    expect(typeof offHist === 'string' ? offHist : offHist.text).toContain('已关闭');
 
     // 切到 relay 模式
     cfg.friendChatMode = 'relay';
@@ -497,7 +505,8 @@ describe('安全边界：私聊确认门、好友隐私开关与截图看图开�
     const notAllowed = await sendTool.handler({ friend: 'Bob', message: 'hi' }, ctxOf({ round: 2 }));
     expect(typeof notAllowed === 'object' && notAllowed.failed).toBe(true);
     const notAllowedHist = await histTool.handler({ friend: 'Bob' }, ctxOf({ round: 2 }));
-    expect(String(notAllowedHist)).toContain('白名单');
+    expect(typeof notAllowedHist === 'object' && notAllowedHist.failed).toBe(true);
+    expect(typeof notAllowedHist === 'string' ? notAllowedHist : notAllowedHist.text).toContain('白名单');
 
     // 陌生 17 位 SteamID64 被拒
     const unknownId = await sendTool.handler({ friend: '76561199999999999', message: 'hi' }, ctxOf({ round: 2 }));
@@ -539,21 +548,28 @@ describe('安全边界：私聊确认门、好友隐私开关与截图看图开�
     expect(sent).toHaveLength(1);
   });
 
-  it('steam_screenshots 未开启 screenshotReachOut 时拒看原图，开启但模型不支持图片时明示未附原图', async () => {
+  it('steam_screenshots 未开启 screenshotReachOut 时 auto 隐藏、full 兜底拒看原图，开启但模型不支持图片时明示未附原图', async () => {
     const root = mkTmp('steam-shot-gate-');
     const shots = join(root, 'userdata', '123', '760', 'remote', '570', 'screenshots');
     mkdirSync(shots, { recursive: true });
     writeFileSync(join(shots, 'shot.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
 
-    const toolsClosed = steamTools({
+    const toolsAutoClosed = steamTools({
       cfg: () => ({ enabled: true, steamPath: root, steamId: '123', apiKey: '', timeoutMs: 3000, screenshotReachOut: false }),
+      timezone: 'Asia/Shanghai',
+    });
+    expect(toolsAutoClosed.find((t) => t.name === 'steam_screenshots')).toBeUndefined();
+
+    const toolsClosed = steamTools({
+      cfg: () => ({ enabled: true, toolset: 'full', steamPath: root, steamId: '123', apiKey: '', timeoutMs: 3000, screenshotReachOut: false }),
       timezone: 'Asia/Shanghai',
     });
     const shotToolClosed = toolsClosed.find((t) => t.name === 'steam_screenshots')!;
     const listOnly = await shotToolClosed.handler({ view: false }, ctxOf());
     expect(String(listOnly)).toContain('最近 1 张截图');
     const denied = await shotToolClosed.handler({ view: true }, ctxOf());
-    expect(String(denied)).toContain('未开启');
+    expect(typeof denied === 'object' && denied.failed).toBe(true);
+    expect(typeof denied === 'string' ? denied : denied.text).toContain('未开启');
 
     const toolsNoVision = steamTools({
       cfg: () => ({ enabled: true, steamPath: root, steamId: '123', apiKey: '', timeoutMs: 3000, screenshotReachOut: true }),
@@ -733,7 +749,7 @@ describe('Millennium 本机桥接插件与受鉴权回环服务 (millennium-brid
         friend: { steamId64: friendSid, name: '舒浅SANAY', nickname: '小舒', stateCode: 1, state: '在线', gameAppId: '', gameName: '', richPresence: '' },
         records: [
           { steamId64: friendSid, senderName: '你(助手)', fromSelf: true, senderRole: 'assistant' as const, message: '在呢', at: Date.now() - 3000 },
-          { steamId64: friendSid, senderName: '伙伴本人', fromSelf: true, senderRole: 'partner' as const, message: '截个图让我看看', at: Date.now() - 2000 },
+          { steamId64: friendSid, senderName: '本人', fromSelf: true, senderRole: 'partner' as const, message: '截个图让我看看', at: Date.now() - 2000 },
           { steamId64: friendSid, senderName: '舒浅SANAY(小舒)', fromSelf: false, senderRole: 'friend' as const, message: '关了', at: Date.now() - 1000 },
         ],
       }),
@@ -751,7 +767,7 @@ describe('Millennium 本机桥接插件与受鉴权回环服务 (millennium-brid
       ),
     );
     expect(out).toContain('你(助手): 在呢');
-    expect(out).toContain('伙伴本人: 截个图让我看看');
+    expect(out).toContain('本人: 截个图让我看看');
     expect(out).toContain('舒浅SANAY(小舒): 关了');
 
     cm.stop();

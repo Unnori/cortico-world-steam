@@ -1,5 +1,22 @@
 # 更新日志
 
+## 1.2.0
+
+响应社区对 Token 占用的反馈，重排工具注册与提示词架构，并全面升级至 Unnori 轻融合开发与发布规范。
+
+### 新增与调整
+- **工具集随开关自动启停 + 三档兜底配置（`worlds.steam.toolset`）**：
+  - `auto`（默认）：基础 10 个工具常驻，`steam_screenshots`、`steam_friends`、`steam_chat_send`、`steam_chat_history` 4 个隐私/联动工具分别跟随 `screenshotReachOut`、`friendsEnabled`、`friendChatMode` 自动注册或隐藏，默认态工具声明直降约 46%（4,948 → 2,831 字符）。
+  - `minimal`（极简）：仅注册 `steam_now`（167 字符 / 58 est. tokens），专为只需知晓当前在玩游戏与开退游提醒的轻陪伴场景设计。
+  - `full`（完整兜底）：保留全部 14 个工具注册，未开权限仍由 handler 实时校验拦回并返回统一 `{ text, failed: true }`。
+- **提示词与工具 Schema 深度瘦身**：
+  - `ENV_PROMPT.md` 重写为 11 行客观骨架（669 → 215 est. tokens，降幅 68%），隐私与私聊细则改为经 `steam.capabilities` 与 `steam.chat_mode` 按开启状态渐进披露，并移除前缀中高频跳动的本局分钟数以保护 KV Cache。
+  - `steam_pick` 参数从 5 个收敛至 `mode` + `count` 两个核心参数（687 → 375 字符），全部 14 个工具均长压至 25 字。
+- **Unnori 个人风格 WebUI、双层多语言与新图标**：
+  - WebUI 迁移至 TypeScript + 轻融合主题 CSS（`.un-steam-*` 全随宿主亮暗变量）+ 19 枚本地 Phosphor Duotone SVG 图标 + 12 位 SHA-256 内容哈希打包；移除配置页与宿主重复的 `enabled` 开关，重构「搭子与私聊」实时计数筛选与双角色胶囊交互，「账号登录」风险说明默认折叠减压且高危动作前强制逐项风险确认。
+  - 引入单一事件源 `src/events.ts` 与双层 i18n（`src/locales/{zh,en}.json` + `<dataDir>/steam/locales/<lang>.json` 持久覆盖）。
+  - 更换 512×512 统一风格扩展图标至 `assets/icon.png`，补齐中英双语 README 与 `ASSETS_LICENSE.md`。
+
 ## 1.1.1
 
 优化好友私聊的入站防抖、轮询延迟与多方发言上下文连贯性。
@@ -7,50 +24,31 @@
 ### 改进内容
 - **好友连发防抖合并与可配置投递策略**：新增热生效配置 `friendChatDebounceSeconds`（默认 3 秒，支持 `0–15` 秒）将同一好友连续拆条发言合并为单条事件，并新增 `friendChatTrigger`（默认 `debounce`，支持 `preempt` / `flush` / `interrupt` / `piggyback`），按需选择防抖成批投递或抢占尚未输出的旧回复。
 - **热聊期自适应轮询与同秒多条防漏**：私聊轮询在近 3 分钟活跃对话期间自动加速至 3 秒（空闲回落至 10 秒），水位线升级为 `(timestamp, ordinal)` 并将单次拉取提高至 20 条，降低消息延迟并避免同秒多条漏抓。
-- **伙伴真人插话同步与三方发言精准区分**：
-  - 新增内部事件 `steam.partner_message`（`origin: 'internal'`、`trigger: 'piggyback'`），在白名单与私聊模式下同步伙伴本人在 Steam 客户端发给好友的消息（不单独唤醒，随后续好友回复按严格时间顺序同批带入上下文）。
-  - 为助手通过 `steam_chat_send` 发出的消息建立单次消费回声指纹，避免把助手自己的发言误判为伙伴插话；`steam_chat_history` 明确区分标注 `你(助手)`、`伙伴本人` 与好友的 `真名(昵称)`。
-  - 更新环境提示词与契约自描述，补充三方发言区分说明。
+- **真人插话同步与三方发言精准区分**：
+  - 新增内部事件 `steam.partner_message`（`origin: 'internal'`、`trigger: 'piggyback'`），在白名单与私聊模式下同步本人在 Steam 客户端发给好友的消息（不单独唤醒，随后续好友回复按严格时间顺序同批带入上下文）。
+  - 为助手通过 `steam_chat_send` 发出的消息建立单次消费回声指纹，避免把助手自己的发言误判为本人插话；`steam_chat_history` 明确区分标注助手、本人与好友三方发言。
 
 ## 1.1.0
 
 全面升级 Steam World：迁移至纯 HTTPS 网页接口零桌面冲突架构，新增单次会话、吃灰盲盒、截图库、愿望单/史低盯梢、好友备注与搭子置顶、三页签风险隔离面板及可选本机 Millennium 发私聊桥接。
 
 ### 新增能力
-- **纯 HTTPS Steam 网页接口联动（零桌面冲突）**：基于 `steam-session`（`WebBrowser` 平台）手机 App 扫码换取网页 `access_token`，彻底移除 `steam-user` 与 CM WebSocket 长连接，物理上绝不挤掉本机 PC Steam「好友与聊天」。按需提供局内副状态（Rich Presence 中文本地化）、好友在线/在玩/备注昵称、账号新增游戏授权提醒（`steam.purchase`）、固定开黑搭子雷达（`steam.squad`）、私密愿望单同步、社区通知（`steam.notification`）与好友私聊收件/查历史（`steam.message` / `steam_chat_history`）。
-- **好友备注、游戏识别、搭子置顶与 Steam 风格好友矩阵**：
-  - 接入 `IPlayerService/GetNicknameList/v1/` 按 `真名(昵称)` 展示备注，接入 `IStoreBrowseService/GetItems/v1/` 批量解析中文游戏名；64 位非 Steam 快捷方式或未命中商店 ID 统一标注为 `非Steam游戏中`。
-  - `steam_friends` 自动将固定开黑搭子置顶并标注 `[开黑搭子]`（离线时同样展示）。
-  - WebUI 好友列表采用 Steam 原生配色（游戏中绿 / 在线蓝 / 离开琥珀 / 离线灰），支持搜索、状态筛选、手动刷新状态、隐藏真实 SteamID64 及吸顶表头层叠修复。
-- **可选本机 Millennium 发私聊桥接插件（高风险隔离区）**：内置检测、一键安装/更新与卸载配套 Millennium 插件 `cortico-steam-bridge`（Lua 后端 + Steam SharedJSContext 前端），经 `127.0.0.1` 随机端口 + 每会话随机 Bearer Token（拒绝浏览器 `Origin` 头）复用本机 Steam 既有连接直发私聊、绝不顶号；权限与「配置」页私聊开关、白名单及确认门严格分离。
-- **私聊状态实时内部同步（`steam.chat_state`）**：热切 `friendChatMode`、白名单或 Millennium 桥接上下线后，在外部私聊到达前自动同步可信内部快照事件（`origin: 'internal'`、`tags: ['snapshot']`），避免会话系统前缀滞后同时守住内外信任边界。
-- **单次游玩会话、吃灰盲盒与工具过滤**：新增 `SessionStore` 记录每局时长/副状态/新解锁成就；新增 `steam_pick` 随机抽选吃灰游戏；内置过滤 OBS、Wallpaper Engine、Lossless Scaling、SteamVR 等非游戏工具软件。
-- **本地截图库、愿望单与史低降价盯梢**：新增 `steam_screenshots` / `steam.screenshot` 与 `steam_wishlist` / `steam.deal`，支持目标价提醒与本区 ITAD 史低对比。
-- **网络代理配置与一键测速**：支持 `auto` / `direct` / 手动 `HTTP` 与 `SOCKS5` 代理及面板一键连通测速；国内网络不可达时优雅降级返回本机事实并启用短熔断。
-
-### 安全、隐私与规范加固
-- **敏感开关默认全部关闭**：`screenshotReachOut`、`friendsEnabled`、`cmEnabled`、`communityNotify` 默认为 `false`，`friendChatMode` 默认为 `'off'`；隐私组高风险项全部标注 `'x-warning': true`。
-- **WebUI 三页签风险隔离**（`apikey` 代理与只读密钥 / `account` 账号登录与本机桥接高风险隔离区 / `social` 搭子与私聊需登录区），各页签严格按方法白名单隔离 RPC。
-- **外发私聊机械确认门与信任边界**：`steam_chat_send` 启用 `barrierAfter: true`、已知好友强校验、白名单校验、中止信号检查与 `relay` 模式跨轮 `confirm_token` 确认门；外部事件统一 `origin: 'external'` 与 `senderKey`，不混写系统规则。
-- **工程与发布规范**：清理未使用的 `steam-user` 依赖，新增 `pnpm-workspace.yaml` 显式声明 pnpm 11 构建脚本策略，补齐 GitHub Actions CI 与 npm Trusted Publishing 发布工作流。
+- **纯 HTTPS Steam 网页接口联动（零桌面冲突）**：基于 `steam-session`（`WebBrowser` 平台）手机扫码换取网页 `access_token`，彻底移除 `steam-user` 与 CM WebSocket 长连接，物理上不挤掉本机 PC Steam「好友与聊天」。按需提供局内副状态、好友与备注、新增授权（`steam.purchase`）、开黑搭子雷达（`steam.squad`）、私密愿望单、社区通知（`steam.notification`）与好友私聊收件/查历史。
+- **好友备注、搭子置顶与可选本机 Millennium 桥接**：接入备注与中文游戏名解析，开黑搭子在 `steam_friends` 自动置顶；提供高风险隔离区一键安装/卸载 `cortico-steam-bridge`，仅监听 `127.0.0.1` 随机端口与随机 Bearer Token 复用桌面端发信。
+- **单次会话、吃灰盲盒、工具过滤、截图库、愿望单/史低盯梢与代理测速**：本地记录单次游玩时长与成就，内置过滤 OBS / Wallpaper Engine / Lossless Scaling，支持 `auto` / `direct` / 手动 HTTP 与 SOCKS5 代理及一键测速。
+- **安全与隐私加固**：所有敏感开关默认关闭并标 `'x-warning': true`，三页签按风险域隔离 RPC，外发私聊强制 `barrierAfter`、已知好友/白名单校验与 `relay` 跨轮 `confirm_token` 确认门。
 
 ## 1.0.2
 
-解锁成就时能通知了,而且不需要 API key。
+解锁成就时能通知了，而且不需要 API key。
 
-- 新增 `steam.achievement` 事件:解锁成就时推一条,里面按**全服完成率**从稀到常见排。
-  完成率就是稀有度,越小越稀罕;越普通的越倾向于不打扰。
-- 稀有度取自本地成就缓存里的 `flAchieved`,解锁时间取自 `rtUnlocked` —— 两个字段 Steam
-  客户端一直写在 `librarycache/<appid>.json` 里,只是之前没读。**不配 API key 也能用。**
-- 新增两个配置项:`achievementReachOut`(默认开)与 `achievementThreshold`(默认 35%)。
-- 修掉 `reachOut` 误伤:关掉「开游戏递话」会连带让成就通知也停掉。两者现在是独立开关。
-- 修掉缺解锁时间的已解锁成就被反复当成「刚解锁」的问题,避免每次重建基线都重播历史成就。
+- 新增 `steam.achievement` 事件：按本地缓存 `flAchieved` 全服完成率从稀到常见推送。
+- 新增 `achievementReachOut`（默认开）与 `achievementThreshold`（默认 35%），并与 `reachOut` 解耦。
+- 修复缺解锁时间的旧成就被误判为新解锁的问题。
 
 ## 1.0.1
 
-- 换扩展卡片图标:改用 `src/icon.png`(512×512),替掉原来的 `icon.svg`。
-- 模板占位符补上 `vars` 声明。
-- 修掉 API key 自检绕过用户代理的问题。
+- 换用 512×512 扩展卡片图标，补齐模板占位符 `vars` 声明，修复 API key 自检绕过代理的问题。
 
 ## 1.0.0
 

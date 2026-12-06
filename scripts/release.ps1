@@ -65,24 +65,12 @@ if ($Version -and $Version -ne $current) {
 $version = $pkg.version
 
 if (-not $SkipChecks) {
-  Step 2 'Local checks (typecheck + tests)'
-  $tsc = Join-Path $PkgDir 'node_modules\.bin\tsc.cmd'
-  $vitest = Join-Path $PkgDir 'node_modules\.bin\vitest.cmd'
-  if (Test-Path $tsc) {
-    Push-Location $PkgDir
-    $r = Invoke-Native $tsc @('--noEmit')
-    Pop-Location
-    if ($r.Code -ne 0) { $r.Output | Select-Object -Last 10; Die 'typecheck failed' }
-    Ok 'typecheck'
-  } else { Warn 'no typescript installed, skipped' }
-  if (Test-Path $vitest) {
-    Push-Location $PkgDir
-    $r = Invoke-Native $vitest @('run', '--reporter=dot')
-    Pop-Location
-    $r.Output | Select-Object -Last 3
-    if ($r.Code -ne 0) { Die 'tests failed' }
-    Ok 'tests'
-  } else { Warn 'no vitest installed, skipped' }
+  Step 2 'Local checks (build + typecheck + web typecheck + tests)'
+  Push-Location $PkgDir
+  $r = Invoke-Native 'pnpm' @('run', 'verify')
+  Pop-Location
+  if ($r.Code -ne 0) { $r.Output | Select-Object -Last 20; Die 'verify failed' }
+  Ok 'verify (build:webui + typecheck + typecheck:web + tests)'
 
   Step 3 'Sync describe.json and run the official extension check'
   if (-not $RepoRoot) {
@@ -121,11 +109,9 @@ if (-not $tgz) { Pop-Location; $r.Output | Select-Object -Last 15; Die 'npm pack
 $listing = @(& tar -tzf $tgz.Name)
 $count = $listing.Count
 Ok "$($tgz.Name) - $count files - $([math]::Round($tgz.Length / 1KB, 1)) kB"
-# 包里必须有的东西,缺了装到用户机器上就是缺文件
-foreach ($need in @('package/package.json', 'package/src/index.ts', 'package/describe.json', 'package/CHANGELOG.md', 'package/src/webui/client.js')) {
-  if (-not ($listing | Select-String -SimpleMatch $need)) { Pop-Location; Die "tarball is missing $need" }
-}
-Ok 'tarball listing verified'
+$rCheck = Invoke-Native 'node' @('scripts/check-release-package.mjs', $tgz.Name)
+if ($rCheck.Code -ne 0) { $rCheck.Output; Pop-Location; Die 'check-release-package failed' }
+Ok 'tarball verified by scripts/check-release-package.mjs'
 Pop-Location
 
 if (-not $Publish) {

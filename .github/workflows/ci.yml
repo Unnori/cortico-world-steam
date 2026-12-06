@@ -32,35 +32,15 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Check WebUI syntax and TypeScript types
-        run: |
-          node --check src/webui/client.js
-          pnpm typecheck
+      - name: Build, Typecheck & Test
+        run: pnpm run verify
 
-      - name: Test and verify Cortico contract
-        run: pnpm test
-
-      - name: Pack and check npm archive
+      - name: Pack and verify npm archive
         run: |
           mkdir -p "$RUNNER_TEMP/npm-package"
           npm pack --ignore-scripts --json --pack-destination "$RUNNER_TEMP/npm-package" > "$RUNNER_TEMP/pack.json"
-          node --input-type=module <<'NODE'
-          import assert from 'node:assert/strict';
-          import { readFileSync } from 'node:fs';
-          import { join } from 'node:path';
-
-          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
-          const report = JSON.parse(readFileSync(join(process.env.RUNNER_TEMP, 'pack.json'), 'utf8'));
-          const pack = Array.isArray(report) ? report[0] : report[pkg.name];
-          assert.equal(pack.id, `${pkg.name}@${pkg.version}`);
-          assert(!pkg.dependencies?.cortico, 'cortico must stay in devDependencies, not dependencies');
-          const files = new Map(pack.files.map(({ path, size }) => [path, size]));
-          const { icon, describe, webUiClient, webUiStyle } = pkg.cortico;
-          for (const path of [pkg.main, icon, describe, webUiClient, webUiStyle].filter(Boolean)) {
-            assert(files.get(path.replace(/^\.\//, '')) > 0, `Missing or empty package file: ${path}`);
-          }
-          console.log(`Verified ${pack.filename}: ${files.size} files, ${pack.size} bytes`);
-          NODE
+          tgz="$(find "$RUNNER_TEMP/npm-package" -maxdepth 1 -name '*.tgz' | head -n 1)"
+          node scripts/check-release-package.mjs "$tgz"
 
       - name: Upload verified archive
         uses: actions/upload-artifact@v7
@@ -89,11 +69,5 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Check WebUI syntax and TypeScript types
-        shell: pwsh
-        run: |
-          node --check src/webui/client.js
-          pnpm typecheck
-
-      - name: Test on Windows
-        run: pnpm test
+      - name: Build, Typecheck & Test on Windows
+        run: pnpm run verify

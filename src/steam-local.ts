@@ -370,27 +370,33 @@ export function readGameAchievements(steamPath: string, steamId: string, appid: 
   const file = join(steamPath, 'userdata', steamId, 'config', 'librarycache', `${appid}.json`);
   if (!existsSync(file)) return null;
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Array<[string, any]>;
+    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
     if (!Array.isArray(parsed)) return null;
-    const entry = parsed.find((row) => Array.isArray(row) && row[0] === 'achievements');
-    const data = (entry?.[1] as any)?.data;
-    if (!data) return null;
+    const entry = parsed.find((row): row is [string, unknown] => Array.isArray(row) && row[0] === 'achievements');
+    const rawBox = entry?.[1];
+    const data =
+      rawBox && typeof rawBox === 'object' && 'data' in rawBox
+        ? (rawBox as { data?: Record<string, unknown> }).data
+        : undefined;
+    if (!data || typeof data !== 'object') return null;
 
     const byId = new Map<string, AchievementItem>();
-    const push = (list: any, achieved: boolean, hidden: boolean): void => {
+    const push = (list: unknown, achieved: boolean, hidden: boolean): void => {
       if (!Array.isArray(list)) return;
-      for (const item of list) {
-        const id = String(item?.strID ?? '');
+      for (const rawItem of list) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const item = rawItem as Record<string, unknown>;
+        const id = String(item.strID ?? '');
         if (!id) continue;
         const next: AchievementItem = {
           id,
-          name: String(item?.strName ?? ''),
-          description: String(item?.strDescription ?? ''),
-          achieved: typeof item?.bAchieved === 'boolean' ? item.bAchieved : achieved,
+          name: String(item.strName ?? ''),
+          description: String(item.strDescription ?? ''),
+          achieved: typeof item.bAchieved === 'boolean' ? item.bAchieved : achieved,
           hidden,
           // rtUnlocked 是秒;未解锁的条目也有这个字段,值为 0
-          unlockedAt: Number(item?.rtUnlocked ?? 0) * 1000,
-          rarity: Number(item?.flAchieved ?? 0),
+          unlockedAt: Number(item.rtUnlocked ?? 0) * 1000,
+          rarity: Number(item.flAchieved ?? 0),
         };
         const prev = byId.get(id);
         // 同一成就同时出现在多个分组时去重,保留更完整的已解锁/带时间/带稀有度版本

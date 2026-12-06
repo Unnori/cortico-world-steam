@@ -1,5 +1,10 @@
 /**
- * Steam World 工具集（14 个工具，紧凑声明 + 精简事实回执）。
+ * Steam World 工具集（14 个声明，紧凑中文描述 + 精简事实回执）。
+ *
+ * I6 Override（Token 敏感场景优化）：默认 `toolset: 'auto'` 下，隐私/联动工具随对应模块开关自动启停，
+ * `toolset: 'minimal'` 仅注册 `steam_now`，`toolset: 'full'` 作为设置兜底始终注册全部 14 个工具。
+ * Cortico MainLoop 通过 `modulePrefixDrift()` 仅在前缀重载时重建工具表，不破坏会话内 KV Cache；
+ * 各敏感工具 handler 内仍保留实时权限校验作为纵深防线。
  *
  * 数据优先级：
  *  - 本地客户端记录（注册表 / localconfig / appmanifest / librarycache / 截图目录 / 会话落盘）
@@ -13,6 +18,7 @@ import type { BlobInput, ToolCallContext, ToolDef, ToolOutcome } from 'cortico/c
 import {
   DEFAULT_FRIEND_CHAT_DEBOUNCE_SECONDS,
   resolveFriendChatTrigger,
+  resolveSteamToolset,
   type SteamConfigSection,
 } from './config.ts';
 import { crossCheck, type CrossCheck, type Verdict } from './cross-check.ts';
@@ -325,8 +331,11 @@ const VERDICT_TEXT: Record<Verdict, string> = {
 };
 
 function verdictTag(check: CrossCheck): string {
-  const icon = check.verdict === 'confirmed' ? '✅' : check.verdict === 'likely' ? '🟡' : check.verdict === 'outside' ? '🔵' : '⚪';
-  return `${icon} ${VERDICT_TEXT[check.verdict]}`;
+  return VERDICT_TEXT[check.verdict];
+}
+
+function fail(text: string): ToolOutcome {
+  return { text, failed: true };
 }
 
 async function achievementGaps(
@@ -355,7 +364,7 @@ async function achievementGaps(
   const missing = schema
     .filter((item) => item.apiName && !unlocked.has(item.apiName) && !item.hidden)
     .map((item) => ({ ...item, percent: rarity?.get(item.apiName) }));
-  if (missing.length === 0) return ['  🎉 全成就'];
+  if (missing.length === 0) return ['  全成就'];
 
   missing.sort((a, b) => (a.percent ?? 101) - (b.percent ?? 101));
   const lines = [`  还差 ${missing.length} 个（由稀有到常见）:`];
@@ -385,37 +394,62 @@ function minutesAgo(at: number): string {
   return `${Math.round(minutes / 60)} 小时前`;
 }
 
+export const MINIMAL_TOOL_NAMES: readonly string[] = ['steam_now'];
+
+/**
+ * 判断单个工具在当前配置下是否应注册给模型：
+ * - `minimal`：仅注册 `steam_now`
+ * - `full`：兜底注册全部 14 个工具（权限关闭时由 handler 拦回）
+ * - `auto`（默认）：基础 10 个工具常驻，4 个隐私/联动工具随对应开关自动启停
+ */
+export function isToolEnabled(name: string, cfg: SteamConfigSection): boolean {
+  const mode = resolveSteamToolset(cfg.toolset);
+  if (mode === 'full') return true;
+  if (mode === 'minimal') return name === 'steam_now';
+  if (name === 'steam_chat_send' || name === 'steam_chat_history') {
+    return cfg.friendChatMode === 'relay' || cfg.friendChatMode === 'auto';
+  }
+  if (name === 'steam_friends') return cfg.friendsEnabled === true;
+  if (name === 'steam_screenshots') return cfg.screenshotReachOut === true;
+  return true;
+}
+
+/** 返回当前配置下实际向模型注册的工具名列表。 */
+export function resolveActiveToolNames(cfg: SteamConfigSection): string[] {
+  return STEAM_TOOL_DECLS.filter((decl) => isToolEnabled(decl.name, cfg)).map((decl) => decl.name);
+}
+
 export const STEAM_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   {
     name: 'steam_now',
     tags: ['read', 'snapshot'],
-    description: '查伙伴当前在玩的 Steam 游戏、本局时长、局内副状态（Rich Presence）、累计时长、成就与 verdict。',
+    description: '查当前在玩游戏、本局时长、副状态、累计时长、成就与 verdict。',
     parameters: { type: 'object', additionalProperties: false, properties: {} },
   },
   {
     name: 'steam_profile',
     tags: ['read'],
-    description: '查伙伴本机 Steam 账号：昵称、SteamID64、在线状态与资料可见性。',
+    description: '查 Steam 昵称、SteamID64、在线状态与可见性。',
     parameters: { type: 'object', additionalProperties: false, properties: {} },
   },
   {
     name: 'steam_playtime',
     tags: ['read'],
-    description: '查指定游戏时长，或按总时长排行（自动过滤工具软件）。',
+    description: '查指定游戏时长或总时长排行（滤工具软件）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        query: { type: 'string', description: '游戏名片段或 appid（多个逗号分隔）；留空给排行。' },
-        top: { type: 'integer', minimum: 1, maximum: 50, default: 10, description: '排行条数。' },
-        since: { type: 'string', description: '筛选该时间后玩过的：YYYY-MM-DD / HH:mm / 7d / 12h / 2w。' },
+        query: { type: 'string', description: '游戏名或 appid，逗号分隔；留空给排行' },
+        top: { type: 'integer', minimum: 1, maximum: 50, default: 10 },
+        since: { type: 'string', description: '起始时间：YYYY-MM-DD/HH:mm/7d/12h/2w' },
       },
     },
   },
   {
     name: 'steam_library',
     tags: ['read'],
-    description: '列出伙伴 Steam 库（自动过滤工具软件）。',
+    description: '列 Steam 游戏库（滤工具软件）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -424,7 +458,7 @@ export const STEAM_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
           type: 'string',
           enum: ['installed', 'played', 'untouched', 'all'],
           default: 'installed',
-          description: 'installed=已装，played=玩过，untouched=未碰过，all=全部。',
+          description: 'installed/played/untouched/all',
         },
         limit: { type: 'integer', minimum: 1, maximum: 200, default: 25 },
       },
@@ -433,7 +467,7 @@ export const STEAM_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   {
     name: 'steam_pick',
     tags: ['read'],
-    description: '吃灰游戏盲盒：按条件随机抽库里的吃灰或未玩游戏（自动过滤工具软件）。',
+    description: '吃灰盲盒：随机抽选库内游戏（滤工具软件）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -442,32 +476,29 @@ export const STEAM_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
           type: 'string',
           enum: ['dusty', 'untouched', 'installed', 'any'],
           default: 'dusty',
-          description: 'dusty=吃灰(默认≤2h或久未玩)，untouched=0时长，installed=已装随机，any=全库随机。',
+          description: 'dusty=吃灰(≤2h或90天未玩)，untouched=0时长，installed=已装，any=全库',
         },
-        max_hours: { type: 'number', minimum: 0, maximum: 500, default: 2, description: 'dusty 模式的累计时长上限（小时）。' },
-        dormant_days: { type: 'integer', minimum: 0, maximum: 3650, description: '可选：至少多少天未玩过。' },
-        installed_only: { type: 'boolean', default: false, description: '仅抽已安装游戏。' },
-        count: { type: 'integer', minimum: 1, maximum: 5, default: 1, description: '抽取数量。' },
+        count: { type: 'integer', minimum: 1, maximum: 5, default: 1 },
       },
     },
   },
   {
     name: 'steam_achievements',
     tags: ['read'],
-    description: '查成就总览或单款进度；show_missing=true 按全服稀有度列未解锁项。',
+    description: '查成就总览或单款进度，可按稀有度列未解锁项。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        query: { type: 'string', description: '游戏名或 appid；留空给总览。' },
-        show_missing: { type: 'boolean', default: false, description: '列出未解锁成就与全服完成率（不含隐藏成就）。' },
+        query: { type: 'string', description: '游戏名或 appid；留空给总览' },
+        show_missing: { type: 'boolean', default: false, description: '列未解锁项与全服完成率' },
       },
     },
   },
   {
     name: 'steam_recent',
     tags: ['read'],
-    description: '查近两周（固定 14 天）游玩记录及本地记录的最近单次游玩会话。',
+    description: '查近两周游玩汇总与本地近期单次会话。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -479,21 +510,21 @@ export const STEAM_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   {
     name: 'steam_price',
     tags: ['read'],
-    description: '查指定游戏在当前区的 Steam 现价、折扣与 ITAD 史低（未拥有也可查）。',
+    description: '查本区 Steam 现价、折扣与 ITAD 史低。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['query'],
       properties: {
-        query: { type: 'string', description: '游戏名或 appid。' },
-        refresh: { type: 'boolean', default: false, description: '忽略缓存现拉。' },
+        query: { type: 'string', description: '游戏名或 appid' },
+        refresh: { type: 'boolean', default: false, description: '忽略缓存现拉' },
       },
     },
   },
   {
     name: 'steam_wishlist',
     tags: ['read', 'act'],
-    description: '查看/增删 Steam 愿望单、增删降价盯梢与立刻检查打折/史低。',
+    description: '查/增删 Steam 愿望单、管理降价盯梢并查折。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -502,37 +533,35 @@ export const STEAM_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
           type: 'string',
           enum: ['list', 'watch', 'unwatch', 'add_wishlist', 'remove_wishlist', 'check_deals'],
           default: 'list',
-          description: '操作类型。',
         },
-        query: { type: 'string', description: '游戏名或 appid（watch/unwatch/add_wishlist/remove_wishlist 必填）。' },
-        target_price: { type: 'number', minimum: 0.01, description: 'watch 可选：目标提醒价（本区货币）。' },
+        query: { type: 'string', description: '游戏名或 appid（增删/盯梢必填）' },
+        target_price: { type: 'number', minimum: 0.01, description: 'watch 目标提醒价' },
       },
     },
   },
   {
     name: 'steam_screenshots',
     tags: ['read'],
-    description: '查本地 Steam 截图库；view=true 时附带最新原图（需开启截图隐私开关）。',
+    description: '查本地截图库；view=true 附最新原图。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        query: { type: 'string', description: '可选：按游戏名或 appid 筛选。' },
-        limit: { type: 'integer', minimum: 1, maximum: 20, default: 5, description: '列表条数。' },
-        view: { type: 'boolean', default: false, description: 'true 时附带最新匹配原图（需开启截图隐私开关）。' },
+        query: { type: 'string', description: '按游戏名或 appid 筛选' },
+        limit: { type: 'integer', minimum: 1, maximum: 20, default: 5 },
+        view: { type: 'boolean', default: false, description: '附最新匹配原图' },
       },
     },
   },
   {
     name: 'steam_friends',
     tags: ['read'],
-    description:
-      '查好友在线、在玩游戏与备注「真名(昵称)」；开黑搭子自动置顶并标 [开黑搭子]（问搭子动态直接调此工具；需开启好友隐私开关）。',
+    description: '查好友在线、在玩与备注（开黑搭子置顶）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        only_online: { type: 'boolean', default: true, description: '仅列在线/游戏中好友（开黑搭子无论是否在线都置顶）。' },
+        only_online: { type: 'boolean', default: true, description: '仅在线/游戏中（搭子恒置顶）' },
         limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
       },
     },
@@ -541,32 +570,28 @@ export const STEAM_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
     name: 'steam_chat_send',
     tags: ['speak'],
     barrierAfter: true,
-    description:
-      '向已知 Steam 好友拟稿或直发私聊（本机 Millennium 桥接在线时直发，否则返回草稿；需开启好友私聊，relay 模式须跨轮 confirm_token）。',
+    description: '向已知好友拟稿或经本机桥接直发私聊（relay 须跨轮 confirm_token）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['friend', 'message'],
       properties: {
-        friend: { type: 'string', description: '好友真名、备注昵称或 SteamID64（须为当前好友）。' },
-        message: { type: 'string', description: '发送内容。' },
-        confirm_token: {
-          type: 'string',
-          description: 'relay 模式专用：传入首轮草稿口令（须在伙伴确认后的后续轮次使用）。',
-        },
+        friend: { type: 'string', description: '好友名、备注或 SteamID64' },
+        message: { type: 'string', description: '消息正文' },
+        confirm_token: { type: 'string', description: 'relay 跨轮确认口令' },
       },
     },
   },
   {
     name: 'steam_chat_history',
     tags: ['read'],
-    description: '读已知 Steam 好友近期私聊记录（需登录并开启好友私聊，受白名单约束）。',
+    description: '读已知好友近期私聊记录（受白名单约束）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['friend'],
       properties: {
-        friend: { type: 'string', description: '好友真名、备注昵称或 SteamID64。' },
+        friend: { type: 'string', description: '好友名、备注或 SteamID64' },
         limit: { type: 'integer', minimum: 1, maximum: 30, default: 10 },
       },
     },
@@ -574,7 +599,7 @@ export const STEAM_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
   {
     name: 'steam_status',
     tags: ['read'],
-    description: '查 Steam 接入状态：路径、账号、网页接口登录、代理、密钥、隐私开关与数据量。',
+    description: '查目录、账号、登录、桥接、代理、工具集与开关状态。',
     parameters: { type: 'object', additionalProperties: false, properties: {} },
   },
 ];
@@ -666,7 +691,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         if (profile.profileUrl) lines.push(`主页: ${profile.profileUrl}`);
         return lines.join('\n');
       } catch (error) {
-        return `[tool failed] ${error instanceof Error ? error.message : String(error)}`;
+        return fail(error instanceof Error ? error.message : String(error));
       }
     },
 
@@ -681,7 +706,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
           ignoredApps: cfg.ignoredApps,
         });
 
-        if (check.verdict === 'idle') return '⚪ idle: 未在玩 Steam 游戏';
+        if (check.verdict === 'idle') return 'idle: 未在玩 Steam 游戏';
 
         if (check.verdict === 'stale') {
           const app = library.byId.get(check.registryAppId);
@@ -712,7 +737,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         if (nowAch) parts.push(`成就 ${nowAch.unlocked}/${nowAch.total}(${Math.round(nowAch.percentage)}%)`);
         return parts.join('\n');
       } catch (error) {
-        return `[tool failed] ${error instanceof Error ? error.message : String(error)}`;
+        return fail(error instanceof Error ? error.message : String(error));
       }
     },
 
@@ -725,7 +750,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         const sinceRaw = asString(args.since);
         const sinceParsed = sinceRaw ? parsePoint(sinceRaw, Date.now(), deps.timezone) : null;
         if (sinceRaw && sinceParsed === null) {
-          return `无法识别时间「${sinceRaw}」，支持 YYYY-MM-DD / HH:mm / 7d / 12h / 2w。`;
+          return fail(`无法识别时间「${sinceRaw}」，支持 YYYY-MM-DD / HH:mm / 7d / 12h / 2w。`);
         }
         const since = sinceParsed ?? 0;
 
@@ -771,7 +796,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         if (library.missingNames > 0) lines.push(`(另有 ${library.missingNames} 款无名，登录或配 API key 可补)`);
         return lines.join('\n');
       } catch (error) {
-        return `[tool failed] ${error instanceof Error ? error.message : String(error)}`;
+        return fail(error instanceof Error ? error.message : String(error));
       }
     },
 
@@ -807,7 +832,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         if (ignoredCount > 0) lines.push(`(已按忽略名单排除 ${ignoredCount} 项工具软件)`);
         return lines.join('\n');
       } catch (error) {
-        return `[tool failed] ${error instanceof Error ? error.message : String(error)}`;
+        return fail(error instanceof Error ? error.message : String(error));
       }
     },
 
@@ -816,32 +841,24 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         const cfg = deps.cfg();
         const library = await loadLibrary(cfg, await getToken());
         const mode = asString(args.mode) ?? 'dusty';
-        const maxHours = asNum(args.max_hours) ?? 2;
-        const dormantDays = asInt(args.dormant_days, 0, 0, 3650);
-        const installedOnly = args.installed_only === true || mode === 'installed';
         const count = asInt(args.count, 1, 1, 5);
         const now = Date.now();
-        const dormantCutoff = dormantDays > 0 ? now - dormantDays * 86_400_000 : 0;
 
         const namedApps = library.apps.filter((app) => Boolean(app.name));
         let pool = filterGames(namedApps, cfg.ignoredApps);
         const ignoredCount = namedApps.length - pool.length;
-        if (installedOnly) pool = pool.filter((app) => app.installed);
+        if (mode === 'installed') pool = pool.filter((app) => app.installed);
 
         if (mode === 'untouched') {
           pool = pool.filter((app) => app.playtime === 0);
         } else if (mode === 'dusty') {
-          const maxMin = maxHours * 60;
           const ninetyDaysAgo = now - 90 * 86_400_000;
           pool = pool.filter(
-            (app) => app.playtime <= maxMin || (app.lastPlayed > 0 && app.lastPlayed < ninetyDaysAgo),
+            (app) => app.playtime <= 120 || (app.lastPlayed > 0 && app.lastPlayed < ninetyDaysAgo),
           );
         }
-        if (dormantCutoff > 0) {
-          pool = pool.filter((app) => app.lastPlayed === 0 || app.lastPlayed <= dormantCutoff);
-        }
 
-        if (pool.length === 0) return '当前条件下没有可抽的游戏，试试放宽条件或登录后补全未安装库。';
+        if (pool.length === 0) return '当前条件下没有可抽的游戏，试试切换模式或登录后补全未安装库。';
 
         // Fisher-Yates 部分洗牌抽取
         const copy = [...pool];
@@ -863,7 +880,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         if (ignoredCount > 0) lines.push(`(已按忽略名单排除 ${ignoredCount} 项工具软件)`);
         return lines.join('\n');
       } catch (error) {
-        return `[tool failed] ${error instanceof Error ? error.message : String(error)}`;
+        return fail(error instanceof Error ? error.message : String(error));
       }
     },
 
@@ -889,7 +906,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
               }
               continue;
             }
-            lines.push(`${label}: ${detail.unlocked}/${detail.total}(${Math.round(detail.percentage)}%)${detail.allUnlocked ? ' 🎉' : ''}`);
+            lines.push(`${label}: ${detail.unlocked}/${detail.total}(${Math.round(detail.percentage)}%)${detail.allUnlocked ? '（全成就）' : ''}`);
             if (!wantsMissing) continue;
             if (detail.allUnlocked) continue;
 
@@ -938,7 +955,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         }
         return lines.join('\n');
       } catch (error) {
-        return `[tool failed] ${error instanceof Error ? error.message : String(error)}`;
+        return fail(error instanceof Error ? error.message : String(error));
       }
     },
 
@@ -996,7 +1013,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         }
         return lines.length > 0 ? lines.join('\n') : '近两周无游玩记录。';
       } catch (error) {
-        return `[tool failed] ${error instanceof Error ? error.message : String(error)}`;
+        return fail(error instanceof Error ? error.message : String(error));
       }
     },
 
@@ -1004,7 +1021,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
       try {
         const cfg = deps.cfg();
         const query = asString(args.query);
-        if (!query) return '请提供游戏名或 appid。';
+        if (!query) return fail('请提供游戏名或 appid。');
         const refresh = args.refresh === true;
         const country = ((cfg.priceCountry ?? 'CN').trim() || 'CN').toUpperCase();
         const cc = country.toLowerCase();
@@ -1125,7 +1142,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         lines.push('来源: Steam / IsThereAnyDeal');
         return lines.join('\n');
       } catch (error) {
-        return `[tool failed] ${error instanceof Error ? error.message : String(error)}`;
+        return fail(error instanceof Error ? error.message : String(error));
       }
     },
 
@@ -1252,7 +1269,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         }
         return lines.join('\n');
       } catch (error) {
-        return `[tool failed] ${error instanceof Error ? error.message : String(error)}`;
+        return fail(error instanceof Error ? error.message : String(error));
       }
     },
 
@@ -1261,16 +1278,18 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         const cfg = deps.cfg();
         const local = localConfig(cfg);
         const steamPath = detectSteamPath(local);
-        if (!steamPath || !existsSync(steamPath)) return '未找到 Steam 目录。';
+        if (!steamPath || !existsSync(steamPath)) return fail('未找到 Steam 目录。');
         const accountId = toAccountId(detectSteamId(local, steamPath));
-        if (!accountId) return '未识别 Steam 账号。';
+        if (!accountId) return fail('未识别 Steam 账号。');
 
         const query = asString(args.query);
         const limit = asInt(args.limit, 5, 1, 20);
         const wantsView = args.view === true;
 
         if (wantsView && cfg.screenshotReachOut !== true) {
-          return '本地截图看图未开启（隐私开关默认关闭，需伙伴在 Steam 隐私设置中手动开启 worlds.steam.screenshotReachOut 后才可读取原图；不传 view=true 仍可查数量与时间列表）。';
+          return fail(
+            '本地截图看图未开启（隐私开关默认关闭，需在 Steam 隐私配置中手动开启 worlds.steam.screenshotReachOut 后才可读取原图；不传 view=true 仍可查数量与时间列表）。',
+          );
         }
 
         const installed = readInstalled(steamPath);
@@ -1332,7 +1351,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
           ...(blobs.length > 0 ? { blobs } : {}),
         };
       } catch (error) {
-        return `[tool failed] ${error instanceof Error ? error.message : String(error)}`;
+        return fail(error instanceof Error ? error.message : String(error));
       }
     },
 
@@ -1340,7 +1359,7 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
       try {
         const cfg = deps.cfg();
         if (cfg.friendsEnabled !== true) {
-          return '好友查询未开启（隐私开关默认关闭，需在 Steam 隐私设置里手动打开 worlds.steam.friendsEnabled）。';
+          return fail('好友查询未开启（隐私开关默认关闭，需在 Steam 隐私配置里手动打开 worlds.steam.friendsEnabled）。');
         }
         const onlyOnline = args.only_online !== false;
         const limit = asInt(args.limit, 20, 1, 100);
@@ -1386,18 +1405,18 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         }
 
         const local = localConfig(cfg);
-        if (!local.apiKey) return '未配 Steam API key（或在「账号登录（高风险）」页签扫码启用纯 HTTPS 网页接口）。';
+        if (!local.apiKey) return fail('未配 Steam API key（或在「账号登录」页签扫码启用纯 HTTPS 网页接口）。');
 
         const steamPath = detectSteamPath(local);
         const steamId64 = toSteamId64(detectSteamId(local, steamPath));
-        if (!steamId64) return '未识别 SteamID64。';
+        if (!steamId64) return fail('未识别 SteamID64。');
 
         const ids = await fetchFriendIds(webConfig(cfg, steamId64));
-        if (!ids) return '拿不到好友列表（好友列表可能为私密，或 key 与账号不匹配）。';
+        if (!ids) return fail('拿不到好友列表（好友列表可能为私密，或 key 与账号不匹配）。');
         if (ids.length === 0) return '暂无好友。';
 
         const people = await fetchPlayerSummaries(webConfig(cfg, steamId64), ids);
-        if (!people) return '好友资料拉取失败。';
+        if (!people) return fail('好友资料拉取失败。');
 
         const isApiInGame = (p: (typeof people)[number]): boolean =>
           Boolean(p.gameName && !isIgnoredApp('', p.gameName, cfg.ignoredApps));
@@ -1421,39 +1440,33 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         }
         return lines.join('\n');
       } catch (error) {
-        return `[tool failed] ${error instanceof Error ? error.message : String(error)}`;
+        return fail(error instanceof Error ? error.message : String(error));
       }
     },
 
     steam_chat_send: async (args, ctx?: ToolCallContext): Promise<string | ToolOutcome> => {
       try {
-        if (ctx?.signal?.aborted) return { text: '操作已取消，未发送消息。', failed: true };
+        if (ctx?.signal?.aborted) return fail('操作已取消，未发送消息。');
         const cfg = deps.cfg();
         const mode = cfg.friendChatMode ?? 'off';
         if (mode !== 'relay' && mode !== 'auto') {
-          return {
-            text: 'Steam 好友私聊已关闭（隐私开关默认关闭，需在 Steam 隐私设置中开启 worlds.steam.friendChatMode）。',
-            failed: true,
-          };
+          return fail('Steam 好友私聊已关闭（隐私开关默认关闭，需在 Steam 隐私配置中开启 worlds.steam.friendChatMode）。');
         }
         const cm = deps.cm?.();
         if (!cm || !cm.status(true).connected) {
-          return { text: '未登录 Steam 网页接口（请先在「账号登录（高风险）」页签扫码登录）。', failed: true };
+          return fail('未登录 Steam 网页接口（请先在「账号登录」页签扫码登录）。');
         }
         const friend = asString(args.friend) ?? '';
         const message = asString(args.message) ?? '';
-        if (!message) return { text: '消息内容不能为空。', failed: true };
+        if (!message) return fail('消息内容不能为空。');
 
         const resolved = cm.resolveFriend(friend, { requireKnown: true });
-        if (!resolved.ok) return { text: `发送被拒: ${resolved.error}`, failed: true };
+        if (!resolved.ok) return fail(`发送被拒: ${resolved.error}`);
         const friendLabel = formatFriendDisplayName(resolved.friend);
 
         const allowlist = parseTargetList(cfg.friendChatAllowlist);
         if (allowlist.length > 0 && !matchesFriendTarget(resolved.friend, allowlist)) {
-          return {
-            text: `发送被拒: ${friendLabel}(${resolved.friend.steamId64}) 不在好友私聊白名单内。`,
-            failed: true,
-          };
+          return fail(`发送被拒: ${friendLabel}(${resolved.friend.steamId64}) 不在好友私聊白名单内。`);
         }
 
         if (mode === 'relay') {
@@ -1469,34 +1482,28 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
               createdAt: Date.now(),
               ...(ctx?.round !== undefined ? { createdRound: ctx.round } : {}),
             });
-            return `[未发送 · 已生成代回草稿] 对象: ${friendLabel}(${resolved.friend.steamId64}) · 内容: ${message} · confirm_token=${token}。请先向伙伴转述并征得明确同意，在伙伴确认后的后续轮次再带此 confirm_token 调用 steam_chat_send 发出。`;
+            return `[未发送 · 已生成代回草稿] 对象: ${friendLabel}(${resolved.friend.steamId64}) · 内容: ${message} · confirm_token=${token}。请先向用户转述并征得明确同意，在确认后的后续轮次再带此 confirm_token 调用 steam_chat_send 发出。`;
           }
           const draft = pendingDrafts.get(confirmToken);
           if (!draft || Date.now() - draft.createdAt > DRAFT_TTL_MS) {
             pendingDrafts.delete(confirmToken);
-            return { text: '确认口令无效或已过期，未发送消息；请重新生成草稿并请伙伴确认。', failed: true };
+            return fail('确认口令无效或已过期，未发送消息；请重新生成草稿并请用户确认。');
           }
           if (draft.steamId64 !== resolved.friend.steamId64 || draft.message !== message) {
-            return {
-              text: '确认口令与当前收件人或消息内容不一致，已拒绝发送（须与伙伴确认过的草稿完全一致）。',
-              failed: true,
-            };
+            return fail('确认口令与当前收件人或消息内容不一致，已拒绝发送（须与已确认草稿完全一致）。');
           }
           if (ctx?.round !== undefined && draft.createdRound !== undefined && ctx.round <= draft.createdRound) {
-            return {
-              text: '不能在同一主循环轮次内同时生成草稿并确认发送；请先向伙伴转述并等待伙伴明确同意后再发送。',
-              failed: true,
-            };
+            return fail('不能在同一主循环轮次内同时生成草稿并确认发送；请先向用户转述并等待明确同意后再发送。');
           }
           pendingDrafts.delete(confirmToken);
         }
 
-        if (ctx?.signal?.aborted) return { text: '操作已取消，未发送消息。', failed: true };
+        if (ctx?.signal?.aborted) return fail('操作已取消，未发送消息。');
         const res = await cm.sendFriendMessage(resolved.friend.steamId64, message);
-        if (!res.ok) return { text: `发送失败: ${res.error}`, failed: true };
+        if (!res.ok) return fail(`发送失败: ${res.error}`);
         return `已发给 ${formatFriendDisplayName(res.friend)}(${res.friend.steamId64}): ${message}`;
       } catch (error) {
-        return { text: `[tool failed] ${error instanceof Error ? error.message : String(error)}`, failed: true };
+        return fail(error instanceof Error ? error.message : String(error));
       }
     },
 
@@ -1505,33 +1512,33 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         const cfg = deps.cfg();
         const mode = cfg.friendChatMode ?? 'off';
         if (mode !== 'relay' && mode !== 'auto') {
-          return 'Steam 好友私聊已关闭（隐私开关默认关闭，需在 Steam 隐私设置中开启 worlds.steam.friendChatMode）。';
+          return fail('Steam 好友私聊已关闭（隐私开关默认关闭，需在 Steam 隐私配置中开启 worlds.steam.friendChatMode）。');
         }
         const cm = deps.cm?.();
         if (!cm || !cm.status(true).connected) {
-          return '未登录 Steam 网页接口（请先在「账号登录（高风险）」页签扫码登录）。';
+          return fail('未登录 Steam 网页接口（请先在「账号登录」页签扫码登录）。');
         }
         const friend = asString(args.friend) ?? '';
         const resolved = cm.resolveFriend(friend, { requireKnown: true });
-        if (!resolved.ok) return `读取失败: ${resolved.error}`;
+        if (!resolved.ok) return fail(`读取失败: ${resolved.error}`);
         const friendLabel = formatFriendDisplayName(resolved.friend);
         const allowlist = parseTargetList(cfg.friendChatAllowlist);
         if (allowlist.length > 0 && !matchesFriendTarget(resolved.friend, allowlist)) {
-          return `读取被拒: ${friendLabel}(${resolved.friend.steamId64}) 不在好友私聊白名单内。`;
+          return fail(`读取被拒: ${friendLabel}(${resolved.friend.steamId64}) 不在好友私聊白名单内。`);
         }
         const limit = asInt(args.limit, 10, 1, 30);
         const res = await cm.getFriendChatHistory(resolved.friend.steamId64, limit);
-        if (!res.ok) return `读取失败: ${res.error}`;
+        if (!res.ok) return fail(`读取失败: ${res.error}`);
         const resLabel = formatFriendDisplayName(res.friend);
         if (res.records.length === 0) return `与 ${resLabel} 暂无近期私聊记录。`;
         const lines = [`与 ${resLabel}(${res.friend.steamId64}) 近 ${res.records.length} 条私聊:`];
         for (const r of res.records) {
-          const who = r.senderRole === 'assistant' ? '你(助手)' : r.fromSelf ? '伙伴本人' : r.senderName;
+          const who = r.senderRole === 'assistant' ? '你(助手)' : r.fromSelf ? '本人' : r.senderName;
           lines.push(`- [${fmtDateTime(r.at, deps.timezone).slice(5)}] ${who}: ${r.message}`);
         }
         return lines.join('\n');
       } catch (error) {
-        return `[tool failed] ${error instanceof Error ? error.message : String(error)}`;
+        return fail(error instanceof Error ? error.message : String(error));
       }
     },
 
@@ -1574,9 +1581,12 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
           typeof cfg.friendChatDebounceSeconds === 'number' && Number.isFinite(cfg.friendChatDebounceSeconds)
             ? Math.min(15, Math.max(0, Math.trunc(cfg.friendChatDebounceSeconds)))
             : DEFAULT_FRIEND_CHAT_DEBOUNCE_SECONDS;
+        const toolsetMode = resolveSteamToolset(cfg.toolset);
+        const activeTools = resolveActiveToolNames(cfg);
         const lines = [
           `目录: ${library.steamPath}`,
           `账号: ${library.steamId64 || library.accountId || '未识别'}`,
+          `工具集: ${toolsetMode} (${activeTools.length}/${STEAM_TOOL_DECLS.length})`,
           `网页接口登录: ${cmStatus?.connected ? `已连接(${cmStatus.personaName || cmStatus.steamId64} · 好友 ${cmStatus.friendsCount})` : cfg.cmEnabled !== true ? '已关闭' : cmStatus?.configured ? `未就绪(${cmStatus.lastError || '同步中'})` : '未登录'}`,
           `本机发信桥接(Millennium): ${bridgeText}`,
           `代理: ${net.proxy ? `${net.mode} (${net.proxy})` : `${net.mode} (直连)`}${apiCoolSec > 0 ? ` · Steam API 暂不可达(冷却 ${apiCoolSec}s)` : ''}`,
@@ -1588,12 +1598,13 @@ export function steamTools(deps: ToolDeps): ToolDef[] {
         ];
         return lines.join('\n');
       } catch (error) {
-        return `[tool failed] ${error instanceof Error ? error.message : String(error)}`;
+        return fail(error instanceof Error ? error.message : String(error));
       }
     },
   };
 
-  return STEAM_TOOL_DECLS.map((decl) => ({
+  const activeCfg = deps.cfg();
+  return STEAM_TOOL_DECLS.filter((decl) => isToolEnabled(decl.name, activeCfg)).map((decl) => ({
     ...decl,
     handler: (args, ctx) => {
       setProxy(deps.cfg().proxy);

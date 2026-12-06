@@ -111,10 +111,13 @@
 > 用 `reg query` 而不是脚本调用(76 ms vs 398 ms);用 `Get-CimInstance` 而不是
 > `Get-Process | Where Path`(314 ms vs 3972 ms,差 12 倍);主窗口只对筛出来的那几个 pid 取。
 
-## 配置
+## 配置与工具集收敛
 
-`config.json` 的 `worlds.steam` 分为两组声明在 WebUI 配置页：
-- `world:steam`（基础与本地读取）：路径、账号、代理、价格地区、工具忽略名单、开退游与成就推送、降价巡检间隔。
+`config.json` 的 `worlds.steam` 分为两组声明在 WebUI 配置页（全部由 `src/locales/{zh,en}.json` 驱动，支持 `<dataDir>/steam/locales/<lang>.json` 持久覆盖）：
+- `world:steam`（基础与本地读取）：**工具集档位 `toolset`**（`auto` / `minimal` / `full`）、路径、账号、代理、价格地区、工具忽略名单、开退游与成就推送、降价巡检间隔（World 启停由宿主统一托管，不重复暴露 `enabled`）。
+  - `auto`（默认）：注册 10 个基础工具，`steam_screenshots`、`steam_friends`、`steam_chat_send`、`steam_chat_history` 分别随 `screenshotReachOut`、`friendsEnabled`、`friendChatMode !== 'off'` 自动启停；Cortico MainLoop 通过 `modulePrefixDrift()` 提示前缀重载。
+  - `minimal`：仅注册 `steam_now`（1 个工具，最省 Token）。
+  - `full`：兜底完整模式，始终注册全部 14 个工具，未开权限时在 handler 内拦回并返回 `{ text, failed: true }`。
 - `world:steam:privacy`（隐私与账号联动，高风险项标 `'x-warning': true`，**敏感项默认全部关闭**）：
   - `screenshotReachOut: false`（本地截图读取与推送）
   - `friendsEnabled: false`（好友在线/在玩与备注查询，同时约束纯 HTTPS 网页接口与 API key 两条路径）
@@ -127,71 +130,79 @@
 
 ## 面板与浏览器端产物
 
-World 在 `webUi().panels` 中声明了 **3 个按风险域隔离的页签**，由纯 ES module [src/webui/client.js](../src/webui/client.js) 直接提供（零构建依赖，全部使用宿主 `ctx.ui` 原语与 `onCommit` 规避中文 IME 组词误提交）：
+World 在 `webUi().panels` 中声明了 **3 个按风险域隔离的页签**，源码位于 TypeScript + 轻融合样式 [src/webui/client.ts](../src/webui/client.ts) 与 [src/webui/style.css](../src/webui/style.css)（内置 19 枚 MIT Phosphor Duotone SVG 图标），由 `node scripts/build-webui.mjs` 经 `esbuild` 打包为 12 位 SHA-256 内容哈希产物 `dist/webui-<hash>.js` 与 `dist/webui-<hash>.css`：
 
 | 面板 ID | 标题 | 职责与隔离范围 | 允许的 RPC 方法 |
 |---|---|---|---|
 | `apikey` | 代理与只读密钥 | 无需登录 Steam 账号：网络代理（HTTP / SOCKS5）+ 连通测速、可选 Steam Web API Key 与 ITAD Key | `status`、`save`、`clear`、`save-itad`、`clear-itad`、`proxy-save`、`proxy-test` |
-| `account` | 账号登录（高风险） | 显式告知纯 HTTPS 网页接口说明、手机 App 扫码登录 / 重连 / 登出清凭据、本机 Millennium 桥接插件检测与一键安装/卸载（高风险可选）、只读隐私开关一览 | `status`、`qr-start`、`qr-poll`、`qr-cancel`、`cm-reconnect`、`auth-logout`、`bridge-install`、`bridge-uninstall`、`bridge-status` |
-| `social` | 搭子与私聊（需登录） | 未登录时拦截；已登录后以「真名(昵称)」与 Steam 状态配色展示好友矩阵（支持手动刷新、搜索快筛、非 Steam 游戏识别），勾选固定开黑搭子与私聊白名单 | `status`、`squad-save`、`allowlist-save`、`social-save`、`friends-refresh` |
+| `account` | 账号登录 | 显式告知纯 HTTPS 网页接口说明、手机 App 扫码登录 / 重连 / 登出清凭据、本机 Millennium 桥接插件检测与一键安装/卸载（高风险可选）、工具集与隐私开关一览 | `status`、`qr-start`、`qr-poll`、`qr-cancel`、`cm-reconnect`、`auth-logout`、`bridge-install`、`bridge-uninstall`、`bridge-status` |
+| `social` | 搭子与私聊 | 未登录时拦截；已登录后以「真名(昵称)」与主题自适应状态胶囊展示好友矩阵（支持手动刷新、搜索快筛、非 Steam 游戏识别），勾选固定开黑搭子与私聊白名单 | `status`、`squad-save`、`allowlist-save`、`social-save`、`friends-refresh` |
 
 ## 信任边界与安全防线
 
 - **外部来源隔离**：来自第三方的 `steam.message`（好友私聊）、`steam.squad`（搭子上线/开玩）、`steam.notification`（好友申请/礼物/留言）均标记 `origin: 'external'` 并填写 `senderKey`，与本机事件（`origin: 'internal'`）严格隔离；系统私聊模式与桥接状态经 `steam.chat_mode` 系统前缀变量与可信内部快照事件 `steam.chat_state`（`origin: 'internal'`、`tags: ['snapshot']`）传递，不混写进外部消息正文。
-- **外发私聊机械确认门与可选本机桥接**：`steam_chat_send` 标记 `barrierAfter: true`、检查 `ctx.signal?.aborted`、要求目标属于当前已知好友且命中 `friendChatAllowlist`；`relay` 模式下首次不带 `confirm_token` 仅生成单次有效草稿，必须于后续主循环轮次带回同一口令且目标与内容一致才会执行。未配置本机 Millennium 桥接插件时仅返回拟好草稿；在「账号登录（高风险）」页签主动安装并启用 Millennium 桥接后，经 `127.0.0.1` 随机端口 + 每会话随机 Bearer Token（拒绝浏览器 `Origin` 头）复用本机 Steam 既有会话发信，不建立额外 CM 连接，权限仍完全受 `friendChatMode` 与白名单控制。
+- **外发私聊机械确认门与可选本机桥接**：`steam_chat_send` 标记 `barrierAfter: true`、检查 `ctx.signal?.aborted`、要求目标属于当前已知好友且命中 `friendChatAllowlist`；`relay` 模式下首次不带 `confirm_token` 仅生成单次有效草稿，必须于后续主循环轮次带回同一口令且目标与内容一致才会执行。未配置本机 Millennium 桥接插件时仅返回拟好草稿；在「账号登录」页签主动安装并启用 Millennium 桥接后，经 `127.0.0.1` 随机端口 + 每会话随机 Bearer Token（拒绝浏览器 `Origin` 头）复用本机 Steam 既有会话发信，不建立额外 CM 连接，权限仍完全受 `friendChatMode` 与白名单控制。
 - **传递依赖构建提示**：`steam-session` 携带传递依赖 `protobufjs`，pnpm 严格模式下可能触发 `ignoredBuilds` 提示，不影响纯 JS 运行。
 - **发布前标签校验**：新增账号登录与私聊能力后，发布到公共扩展市场前请在 Cortico 仓运行 `pnpm check:extension <包目录>` 并对照 `TAGS.md` 核验 `cortico.tags`。
 
 ## 环境提示词里的占位符
 
-`src/ENV_PROMPT.md` 使用以下 3 个占位符，均在 `envPromptVars()` 与 `promptDocs[0].vars` 中同步声明：
+`src/ENV_PROMPT.md` 使用以下 4 个占位符，均在 `envPromptVars()` 与 `promptDocs[0].vars` 中同步声明：
 
 | 占位符 | 内容 | 说明 |
 |---|---|---|
-| `steam.now` | 在玩游戏、本局时长与局内副状态 | 每轮刷新，缓存 60 秒 |
-| `steam.account` | 本机或已登录账号 Steam 昵称 | 每轮刷新，缓存 10 分钟 |
-| `steam.chat_mode` | 当前好友私聊模式与白名单状态 | 关闭时为空串，避免将规则混进外部事件正文 |
+| `steam.now` | 在玩游戏与局内副状态（低频稳定快照） | 缓存 60 秒，不放按分钟跳动的计时以保 KV Cache |
+| `steam.account` | 本机或已登录账号 Steam 昵称 | 缓存 10 分钟 |
+| `steam.capabilities` | 工具集档位与已启用的隐私/联动能力规则 | 按开启状态渐进披露，默认全关时返回空串 |
+| `steam.chat_mode` | 当前好友私聊模式、白名单范围与桥接状态 | 关闭时为空串，开启时附三方发言与确认门说明 |
 
 ## 开发与发布
 
 ```bash
 cd <包目录>
-corepack pnpm install
-node --check src/webui/client.js
-pnpm typecheck && pnpm test
+pnpm install
+pnpm run verify
 ```
 
 在 Cortico 仓库根下做发布前检查与自描述导出：
 
 ```bash
-corepack pnpm describe:extension <包目录>
-corepack pnpm check:extension    <包目录>
+pnpm describe:extension <包目录>
+pnpm check:extension    <包目录>
 ```
 
 ## 目录
 
 ```
+assets/
+├── icon.png                512×512 统一风格扩展卡片图标
+└── icons/phosphor/         19 枚裁剪后的 Phosphor Duotone SVG + MIT LICENSE.txt
 src/
-├── index.ts          默认导出 WorldDefinition
-├── definition.ts     id / label / defaults / create / describe（14 工具 / 8 事件）
-├── config.ts         配置段类型 + 安全默认值（隐私项全关）
-├── settings.ts       双配置组 JSON Schema + 三页签隔离面板 RPC + .env 原子删键
-├── world.ts          本机轮询、纯 HTTPS 账号同步、事件推送、webUi 声明、storage 清扫、提示词占位符
-├── tools.ts          14 个工具实现（含搭子置顶、relay 草稿确认门与隐私开关拦截）
-├── cross-check.ts    三方对账（注册表 / 进程 / 主窗口）
-├── ignore.ts         内置与自定义工具软件忽略名单
-├── screenshots.ts    本地 Steam 截图库读取与新增检测
-├── sessions.ts       单次游玩会话持久化（<dataDir>/steam-sessions.json）
-├── wishlist.ts       愿望单同步与史低/降价盯梢（<dataDir>/steam-watchlist.json）
-├── steam-auth.ts     Steam WebBrowser 手机扫码登录与 JWT/Cookie 解析
-├── steam-cm.ts       Steam 纯 HTTPS 网页接口同步客户端（副状态、好友与备注、搭子、私聊收件、新增授权、通知）
-├── steam-local.ts    注册表、localconfig.vdf、appmanifest、成就、截图读取
-├── steam-api.ts      Steam Web API 薄封装
-├── price.ts          现价 / 史低 / 价格缓存（Steam Storefront + ITAD）
-├── http.ts           统一网络出口（auto / direct / HTTP / SOCKS5 代理 + 测速）
-├── time.ts           按配置时区解析/显示时间
-├── strings.ts        三页签与状态文案（zh/en，中性表述）
-├── ENV_PROMPT.md     环境提示词模板
-├── icon.png          扩展卡片图标
-└── webui/client.js   三页签隔离 WebUI 客户端（apikey / account / social）
+├── index.ts                默认导出 WorldDefinition
+├── definition.ts           id / label / defaults / create / describe（14 工具 / 10 事件）
+├── config.ts               配置段类型 + 安全默认值（含 toolset 档位）
+├── events.ts               单一事件目录（驱动 describe.events 与运行时推送）
+├── settings.ts             双配置组 JSON Schema + 三页签隔离面板 RPC + .env 原子删键
+├── world.ts                本机轮询、纯 HTTPS 账号同步、事件推送、webUi 声明、storage 清扫、提示词占位符
+├── tools.ts                14 个工具实现（随开关自动启停、steam_pick 双参数收敛、统一 failed 回执）
+├── locales/                双层 i18n（zh.json / en.json / i18n-kit.ts / index.ts）
+├── strings.ts              i18n 适配薄封装
+├── cross-check.ts          三方对账（注册表 / 进程 / 主窗口）
+├── ignore.ts               内置与自定义工具软件忽略名单
+├── screenshots.ts          本地 Steam 截图库读取与新增检测
+├── sessions.ts             单次游玩会话持久化（<dataDir>/steam-sessions.json）
+├── wishlist.ts             愿望单同步与史低/降价盯梢（<dataDir>/steam-watchlist.json）
+├── steam-auth.ts           Steam WebBrowser 手机扫码登录与 JWT/Cookie 解析
+├── steam-cm.ts             Steam 纯 HTTPS 网页接口同步客户端
+├── steam-local.ts          注册表、localconfig.vdf、appmanifest、成就、截图读取
+├── steam-api.ts            Steam Web API 薄封装
+├── price.ts                现价 / 史低 / 价格缓存（Steam Storefront + ITAD）
+├── http.ts                 统一网络出口（auto / direct / HTTP / SOCKS5 代理 + 测速）
+├── time.ts                 按配置时区解析/显示时间
+├── ENV_PROMPT.md           极简环境提示词模板（215 est. tokens）
+└── webui/
+    ├── client.ts           三页签隔离 WebUI TypeScript 客户端
+    ├── style.css           Unnori 轻融合宿主主题自适应样式
+    ├── icons.ts            零依赖本地 SVG 渲染器（createElementNS + currentColor）
+    └── icons-data.ts       19 枚 Phosphor Duotone 路径数据
 ```

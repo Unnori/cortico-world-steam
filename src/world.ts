@@ -10,11 +10,14 @@ import { candidateAppIds, newUnlocks, readItems, snapshotOf, type AchievementSna
 import {
   DEFAULT_FRIEND_CHAT_DEBOUNCE_SECONDS,
   resolveFriendChatTrigger,
+  resolveSteamToolset,
   type SteamConfigSection,
 } from './config.ts';
 import { crossCheck, hasProcessFor, resetScanCache } from './cross-check.ts';
+import { STEAM_EVENT_BY_TYPE } from './events.ts';
 import { configuredProxy, currentProxy, setProxy } from './http.ts';
 import { isIgnoredApp } from './ignore.ts';
+import { createSteamI18n } from './locales/index.ts';
 import { MillenniumBridgeServer } from './millennium-bridge.ts';
 import { MAX_BLOB_BYTES, ScreenshotWatcher, readScreenshotBytes } from './screenshots.ts';
 import { SessionStore, formatDuration } from './sessions.ts';
@@ -31,9 +34,9 @@ import {
 import { SteamQrAuthManager } from './steam-auth.ts';
 import { SteamCmClient, matchesFriendTarget, parseTargetList } from './steam-cm.ts';
 import { detectSteamId, detectSteamPath, readInstalled, readLoginUsers, readRegistry, toAccountId, toSteamId64, type SteamConfig } from './steam-local.ts';
-import { text } from './strings.ts';
+import { text, type SteamI18n } from './strings.ts';
 import { fmtDateTime } from './time.ts';
-import { steamTools } from './tools.ts';
+import { STEAM_TOOL_DECLS, resolveActiveToolNames, steamTools } from './tools.ts';
 import { WatchlistStore, formatDealLine } from './wishlist.ts';
 
 const ENV_PROMPT_FILE = fileURLToPath(new URL('./ENV_PROMPT.md', import.meta.url));
@@ -76,6 +79,7 @@ export class SteamWorld implements World {
   >();
   private achievementBaseline = new Map<string, AchievementSnapshot>();
 
+  private readonly i18n: SteamI18n;
   private readonly sessions: SessionStore;
   private readonly watchlist: WatchlistStore;
   private readonly screenshots = new ScreenshotWatcher();
@@ -93,6 +97,7 @@ export class SteamWorld implements World {
     private readonly probes: SteamWorldProbes = {},
     private readonly persistCfg: (patch: Partial<SteamConfigSection>) => void = () => {},
   ) {
+    this.i18n = createSteamI18n(dataDir);
     this.sessions = SessionStore.inDir(dataDir);
     this.watchlist = WatchlistStore.inDir(dataDir);
     this.bridge = new MillenniumBridgeServer(() => this.identity().steamPath);
@@ -158,8 +163,27 @@ export class SteamWorld implements World {
     return {
       'steam.now': this.promptNow(),
       'steam.account': this.promptAccount(),
+      'steam.capabilities': this.promptCapabilities(),
       'steam.chat_mode': this.promptChatMode(),
     };
+  }
+
+  private promptCapabilities(): string {
+    const mode = resolveSteamToolset(this.cfg.toolset);
+    const notes: string[] = [];
+    if (mode === 'minimal') {
+      notes.push('工具集：minimal（仅注册 steam_now，不提供库/价格/好友等额外查询工具）');
+    } else if (mode === 'full') {
+      notes.push('工具集：full（兜底模式，注册全部 14 个工具，未开启隐私项调用时拦回）');
+    }
+    if (this.cfg.screenshotReachOut === true) {
+      notes.push('本地截图已开启（仅陈述原图实际内容，不念路径，不断言触发按键，未附原图如实说明）');
+    }
+    if (this.cfg.friendsEnabled === true || parseTargetList(this.cfg.squadFriends).length > 0) {
+      notes.push('好友与搭子感知已开启（查搭子动态调 steam_friends，已自动置顶并带备注）');
+    }
+    if (notes.length === 0) return '';
+    return `${notes.join('；')}。`;
   }
 
   private promptChatMode(): string {
@@ -170,17 +194,18 @@ export class SteamWorld implements World {
     const st = this.bridge.status();
     const canDirectSend = st.bridgeOnline && st.friendsReady;
     const delivery = canDirectSend
-      ? '本机 Millennium 桥接在线，可直接发出私聊'
+      ? '本机 Millennium 桥接在线，可直发私聊'
       : st.pluginInstalled
-        ? '本机 Millennium 桥接当前离线，暂仅生成回复草稿'
-        : '未配置本机 Millennium 发信插件，暂仅生成回复草稿';
+        ? '本机 Millennium 桥接离线，暂仅生成草稿'
+        : '未配置本机 Millennium 桥接插件，暂仅生成草稿';
+    const speakers = '发言区分：[Steam私聊]=好友、[本人在Steam发给 ...]/本人=用户客户端插话、你(助手)=助手经 steam_chat_send 发出；状态变动以内部事件 [Steam 私聊当前状态] 为准';
     if (mode === 'relay') {
-      return `好友私聊模式：relay${scope}（${delivery}）— 须先转述给伙伴，绝不擅自发出；伙伴明确同意后再经 steam_chat_send 草稿与 confirm_token 确认发送。`;
+      return `好友私聊模式：relay${scope}（${delivery}）— 先转述给用户，绝不擅自回复；代回须先经 steam_chat_send 生成草稿，待用户明确同意后再于后续轮次带同一 confirm_token 发出。${speakers}。`;
     }
     if (canDirectSend) {
-      return `好友私聊模式：auto${scope}（${delivery}）— 伙伴已开启自动回复，收到命中范围的好友私聊可直接调 steam_chat_send 回复，无需逐条先请示伙伴（涉及钱款、隐私或重要约定时仍先确认）。`;
+      return `好友私聊模式：auto${scope}（${delivery}）— 已开启自动回复，命中范围的好友私聊可直接调 steam_chat_send 回复（涉钱款、隐私或重要约定仍先确认）。${speakers}。`;
     }
-    return `好友私聊模式：auto${scope}（${delivery}）— 暂无法直发，可先转述给伙伴或生成回复草稿。`;
+    return `好友私聊模式：auto${scope}（${delivery}）— 暂无法直发，可先转述给用户或生成草稿。${speakers}。`;
   }
 
   private localCfg(): SteamConfig {
@@ -237,14 +262,9 @@ export class SteamWorld implements World {
           const appid = check.registryAppId || check.processes[0]?.appid || '';
           const name = appid ? readInstalled(steamPath).get(appid)?.name ?? '' : '';
           if (name && !isIgnoredApp(appid, name, this.cfg.ignoredApps)) {
-            const extra: string[] = [];
-            const active = this.sessions.active();
-            if (active && active.appid === appid) {
-              extra.push(`本局已玩 ${formatDuration(this.nowMs() - active.startedAt)}`);
-            }
+            // 不往系统前缀注入按分钟跳动的本局时长以保 KV Cache，实时时长由 steam_now 工具与退游事件提供
             const rp = this.cm.getSelfRichPresence();
-            if (rp && rp.appid === appid && rp.text) extra.push(rp.text);
-            out = extra.length > 0 ? `伙伴正在玩 ${name}（${extra.join(' · ')}）。` : `伙伴正在玩 ${name}。`;
+            out = rp && rp.appid === appid && rp.text ? `当前正在玩 ${name}（${rp.text}）。` : `当前正在玩 ${name}。`;
           }
         }
       }
@@ -270,13 +290,13 @@ export class SteamWorld implements World {
     try {
       const cmName = this.cm.status(false).personaName;
       if (cmName) {
-        out = `伙伴的 Steam 昵称：${cmName}。`;
+        out = `Steam 昵称：${cmName}。`;
       } else {
         const { steamPath, accountId } = this.identity();
         if (steamPath && accountId) {
           const steamId64 = toSteamId64(accountId);
           const mine = readLoginUsers(steamPath).find((user) => user.steamId64 === steamId64);
-          if (mine?.personaName) out = `伙伴的 Steam 昵称：${mine.personaName}。`;
+          if (mine?.personaName) out = `Steam 昵称：${mine.personaName}。`;
         }
       }
     } catch {
@@ -394,7 +414,7 @@ export class SteamWorld implements World {
   }
 
   private storageParts(language: Language): StoragePart[] {
-    const t = text(language);
+    const t = text(language, this.i18n);
     const pricesFile = this.dataDir ? join(this.dataDir, 'steam-prices.json') : '';
     const cmDir = this.dataDir ? join(this.dataDir, 'steam-cm') : '';
     return [
@@ -403,10 +423,11 @@ export class SteamWorld implements World {
         label: t.storagePrices,
         kind: pricesFile ? 'disk' : 'memory',
         ...(pricesFile ? { location: pricesFile } : {}),
-        stat: () => (pricesFile && existsSync(pricesFile) ? '已缓存价格数据' : '空'),
+        stat: () => (pricesFile && existsSync(pricesFile) ? t.storagePricesHasData : t.storagePricesEmpty),
         clear: () => {
-          if (pricesFile && existsSync(pricesFile)) rmSync(pricesFile, { force: true });
-          return '已清空 Steam 价格缓存';
+          if (!pricesFile || !existsSync(pricesFile)) return t.storagePricesAlreadyEmpty;
+          rmSync(pricesFile, { force: true });
+          return t.storagePricesCleared;
         },
       },
       {
@@ -431,31 +452,32 @@ export class SteamWorld implements World {
         kind: cmDir ? 'disk' : 'memory',
         ...(cmDir ? { location: cmDir } : {}),
         stat: () => {
-          if (!cmDir || !existsSync(cmDir)) return '空';
+          if (!cmDir || !existsSync(cmDir)) return t.storageCmEmpty;
           try {
             const count = readdirSync(cmDir).length;
-            return count > 0 ? `${count} 个缓存文件` : '空';
+            return count > 0 ? t.storageCmCount(count) : t.storageCmEmpty;
           } catch {
-            return '存在';
+            return t.storageCmExists;
           }
         },
         clear: () => {
-          if (cmDir && existsSync(cmDir)) {
-            rmSync(cmDir, { recursive: true, force: true });
-          }
-          return '已清空 Steam 历史会话缓存';
+          if (!cmDir || !existsSync(cmDir)) return t.storageCmAlreadyEmpty;
+          rmSync(cmDir, { recursive: true, force: true });
+          return t.storageCmCleared;
         },
       },
     ];
   }
 
   webUi(language: Language = 'zh'): WorldWebUiDecl {
-    const t = text(language);
+    const t = text(language, this.i18n);
     const hasKey = Boolean(this.apiKey());
     const hasItad = Boolean(this.itadKey());
     const hasToken = Boolean(this.refreshToken());
     const cmOn = this.cfg.cmEnabled === true;
     const cmStat = this.cm.status(hasToken);
+    const toolsetMode = resolveSteamToolset(this.cfg.toolset);
+    const activeTools = resolveActiveToolNames(this.cfg);
     setProxy(this.cfg.proxy);
     const effProxy = currentProxy();
     const rawProxy = configuredProxy();
@@ -481,6 +503,11 @@ export class SteamWorld implements World {
           : { label: t.itadKey, state: 'offline' as const, hint: t.itadKeyUnset },
       ],
       badges: [
+        {
+          label: t.toolset,
+          value: t.toolsetBadge(toolsetMode, activeTools.length, STEAM_TOOL_DECLS.length),
+          tone: toolsetMode === 'minimal' ? ('plain' as const) : ('on' as const),
+        },
         cmStat.connected
           ? { label: t.cmAuth, value: cmStat.personaName || t.cmConnected, tone: 'on' as const }
           : { label: t.cmAuth, value: !cmOn ? t.cmDisabled : hasToken ? t.cmConnecting : t.cmOfflineBadge, tone: 'off' as const },
@@ -540,6 +567,16 @@ export class SteamWorld implements World {
               friendChatMode: this.cfg.friendChatMode ?? 'off',
               communityNotify: this.cfg.communityNotify === true,
             }),
+            getToolsetSummary: () => {
+              const active = resolveActiveToolNames(this.cfg);
+              return {
+                mode: resolveSteamToolset(this.cfg.toolset),
+                activeCount: active.length,
+                totalCount: STEAM_TOOL_DECLS.length,
+                activeTools: active,
+              };
+            },
+            getLocaleOverlay: () => this.i18n.clientOverlay(language, 'panel.'),
             startQr: () => this.qrAuth.startQr(),
             pollQr: () => this.qrAuth.getSnapshot(),
             cancelQr: () => this.qrAuth.cancel(),
@@ -564,7 +601,7 @@ export class SteamWorld implements World {
           method,
           args,
         ),
-      config: steamConfigGroups(language),
+      config: steamConfigGroups(language, this.i18n),
       storage: this.storageParts(language),
       promptDocs: [
         {
@@ -576,6 +613,7 @@ export class SteamWorld implements World {
           vars: [
             { name: 'steam.now', description: t.nowVarDescription },
             { name: 'steam.account', description: t.accountVarDescription },
+            { name: 'steam.capabilities', description: t.capabilitiesVarDescription },
             { name: 'steam.chat_mode', description: t.chatModeVarDescription },
           ],
         },
@@ -740,17 +778,18 @@ export class SteamWorld implements World {
           endedSession && endedSession.achievements.length > 0
             ? `，解锁成就：${endedSession.achievements.map((a) => a.name).join('、')}`
             : '';
-        return `[Steam] 伙伴退出了 ${nameOf(previous)}${dur}${ach}（${fmtDateTime(now, this.timezone)}）。`;
+        return `[Steam] 退出了 ${nameOf(previous)}${dur}${ach}（${fmtDateTime(now, this.timezone)}）。`;
       }
       const action = previous
         ? `切换游戏至 ${nameOf(nextAppId)}（退出 ${nameOf(previous)}${endedSession ? `，玩了 ${formatDuration(endedSession.durationMs)}` : ''}）`
         : `开始游玩 ${nameOf(nextAppId)}`;
-      return `[Steam] 伙伴${action}（${fmtDateTime(now, this.timezone)}）。`;
+      return `[Steam] ${action}（${fmtDateTime(now, this.timezone)}）。`;
     })();
 
+    const spec = STEAM_EVENT_BY_TYPE['steam.activity'];
     host.pushDeferred?.(
-      { type: 'steam.activity', origin: 'internal', senderKey: 'steam.self', render: () => body },
-      { trigger: 'flush' },
+      { type: spec.type, origin: spec.origin, senderKey: 'steam.self', render: () => body },
+      { trigger: spec.trigger },
     );
   }
 
@@ -813,13 +852,14 @@ export class SteamWorld implements World {
         .map((item) => `· ${item.name}【${item.tier} · ${item.rarity.toFixed(1)}%】`);
       const game = installed.get(appid)?.name;
       const body = [
-        `[Steam] 伙伴解锁 ${worth.length} 个成就${game ? `（${game}）` : ''}：`,
+        `[Steam] 解锁 ${worth.length} 个成就${game ? `（${game}）` : ''}：`,
         ...lines,
       ].join('\n');
 
+      const achSpec = STEAM_EVENT_BY_TYPE['steam.achievement'];
       host.pushDeferred?.(
-        { type: 'steam.achievement', origin: 'internal', senderKey: 'steam.self', render: () => body },
-        { trigger: 'flush' },
+        { type: achSpec.type, origin: achSpec.origin, senderKey: 'steam.self', render: () => body },
+        { trigger: achSpec.trigger },
       );
     }
   }
@@ -858,14 +898,15 @@ export class SteamWorld implements World {
       }
       const suffix = omitReason ? `（未附原图：${omitReason}）` : '';
       const textBody = `[Steam] 本地 Steam 截图目录新增一张《${game}》截图（${fmtDateTime(entry.mtimeMs, this.timezone)}）${suffix}。`;
+      const shotSpec = STEAM_EVENT_BY_TYPE['steam.screenshot'];
       host.pushDeferred?.(
         {
-          type: 'steam.screenshot',
-          origin: 'internal',
+          type: shotSpec.type,
+          origin: shotSpec.origin,
           senderKey: 'steam.self',
           render: () => (blobs.length > 0 ? { text: textBody, blobs } : textBody),
         },
-        { trigger: 'flush' },
+        { trigger: shotSpec.trigger },
       );
     }
   }
@@ -879,9 +920,10 @@ export class SteamWorld implements World {
       return fromWatch ? `《${a.name}》（命中盯梢清单，已自动移出）` : `《${a.name}》`;
     });
     const body = `[Steam] 账号新增游戏授权：${names.join('、')}。`;
+    const purchaseSpec = STEAM_EVENT_BY_TYPE['steam.purchase'];
     host.pushDeferred?.(
-      { type: 'steam.purchase', origin: 'internal', senderKey: 'steam.self', render: () => body },
-      { trigger: 'flush' },
+      { type: purchaseSpec.type, origin: purchaseSpec.origin, senderKey: 'steam.self', render: () => body },
+      { trigger: purchaseSpec.trigger },
     );
   }
 
@@ -895,14 +937,15 @@ export class SteamWorld implements World {
         ? `公开广播开始游玩《${ev.gameName}》${ownedLocal ? '（本机已安装）' : ''}`
         : '公开广播上线 Steam';
     const body = `[Steam 搭子] ${ev.name}(${ev.steamId64}) ${detail}。`;
+    const squadSpec = STEAM_EVENT_BY_TYPE['steam.squad'];
     host.pushDeferred?.(
       {
-        type: 'steam.squad',
-        origin: 'external',
+        type: squadSpec.type,
+        origin: squadSpec.origin,
         senderKey: `steam.friend.${ev.steamId64}`,
         render: () => body,
       },
-      { trigger: 'flush' },
+      { trigger: squadSpec.trigger },
     );
   }
 
@@ -939,15 +982,16 @@ export class SteamWorld implements World {
       this.flushFriendBurst(ev.steamId64);
     }
 
-    const body = `[伙伴本人在Steam发给 ${ev.friendName}(${ev.steamId64})] ${ev.message}`;
+    const body = `[本人在Steam发给 ${ev.friendName}(${ev.steamId64})] ${ev.message}`;
+    const partnerSpec = STEAM_EVENT_BY_TYPE['steam.partner_message'];
     host.pushDeferred?.(
       {
-        type: 'steam.partner_message',
-        origin: 'internal',
+        type: partnerSpec.type,
+        origin: partnerSpec.origin,
         senderKey: 'steam.self',
         render: () => body,
       },
-      { trigger: 'piggyback' },
+      { trigger: partnerSpec.trigger },
     );
   }
 
@@ -1003,15 +1047,16 @@ export class SteamWorld implements World {
     const chatState = this.promptChatMode();
     if (chatState && chatState !== this.lastDeliveredChatMode) {
       this.lastDeliveredChatMode = chatState;
+      const stateSpec = STEAM_EVENT_BY_TYPE['steam.chat_state'];
       host.pushDeferred?.(
         {
-          type: 'steam.chat_state',
-          origin: 'internal',
+          type: stateSpec.type,
+          origin: stateSpec.origin,
           senderKey: 'steam.self',
-          tags: ['snapshot'],
+          ...(stateSpec.tags ? { tags: [...stateSpec.tags] } : {}),
           render: () => `[Steam 私聊当前状态] ${chatState}`,
         },
-        { trigger: 'piggyback' },
+        { trigger: stateSpec.trigger },
       );
     }
 
@@ -1021,10 +1066,11 @@ export class SteamWorld implements World {
         ? `[Steam私聊] ${burst.senderName}(${steamId64}): ${burst.items[0].message}`
         : `[Steam私聊] ${burst.senderName}(${steamId64})（连发 ${burst.items.length} 条）:\n${burst.items.map((x) => `- ${x.message}`).join('\n')}`;
     const trigger = resolveFriendChatTrigger(this.cfg.friendChatTrigger);
+    const msgSpec = STEAM_EVENT_BY_TYPE['steam.message'];
     host.pushDeferred?.(
       {
-        type: 'steam.message',
-        origin: 'external',
+        type: msgSpec.type,
+        origin: msgSpec.origin,
         senderKey: `steam.friend.${steamId64}`,
         render: () => body,
       },
@@ -1036,14 +1082,15 @@ export class SteamWorld implements World {
     const host = this.host;
     if (!host) return;
     const body = `[Steam 通知] ${ev.summary}。`;
+    const notifySpec = STEAM_EVENT_BY_TYPE['steam.notification'];
     host.pushDeferred?.(
       {
-        type: 'steam.notification',
+        type: notifySpec.type,
         origin: ev.external ? 'external' : 'internal',
         senderKey: ev.external ? 'steam.community' : 'steam.self',
         render: () => body,
       },
-      { trigger: 'debounce' },
+      { trigger: notifySpec.trigger },
     );
   }
 
@@ -1080,9 +1127,10 @@ export class SteamWorld implements World {
         lines.push(`（说明：愿望单共 ${res.wishlistTotal} 款，按优先级巡检前 ${res.wishlistCount} 款）`);
       }
       const body = lines.join('\n');
+      const dealSpec = STEAM_EVENT_BY_TYPE['steam.deal'];
       this.host.pushDeferred?.(
-        { type: 'steam.deal', origin: 'internal', senderKey: 'steam.store', render: () => body },
-        { trigger: 'flush' },
+        { type: dealSpec.type, origin: dealSpec.origin, senderKey: 'steam.store', render: () => body },
+        { trigger: dealSpec.trigger },
       );
     } catch {
       // 巡检失败留待下一周期

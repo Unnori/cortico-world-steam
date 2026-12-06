@@ -1,8 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { STEAM_DEFAULTS } from '../src/config.ts';
+import { EN_LOCALE, ZH_LOCALE, createSteamI18n, validateLocaleParity } from '../src/locales/index.ts';
 import {
   ITAD_SECRET_NAME,
   STEAM_ACCOUNT_PANEL_ID,
@@ -231,7 +232,9 @@ describe('面板:保存与校验', () => {
     expect(refreshed).toBe(1);
   });
 
-  it('隐私默认值全部默认关闭，且配置组拆分为基础与高风险隐私两组并标 x-warning', () => {
+  it('基础配置组包含 toolset 兜底开关且不重复暴露宿主接管的 enabled 项，隐私默认值全部关闭并标 x-warning', () => {
+    expect(STEAM_DEFAULTS.enabled).toBe(false);
+    expect(STEAM_DEFAULTS.toolset).toBe('auto');
     expect(STEAM_DEFAULTS.screenshotReachOut).toBe(false);
     expect(STEAM_DEFAULTS.friendsEnabled).toBe(false);
     expect(STEAM_DEFAULTS.cmEnabled).toBe(false);
@@ -240,6 +243,11 @@ describe('面板:保存与校验', () => {
 
     const groups = steamConfigGroups('zh');
     expect(groups.map((g) => g.id)).toEqual(['world:steam', 'world:steam:privacy']);
+    const basicProps = groups[0].schema.properties as unknown as Record<string, Record<string, unknown>>;
+    expect(basicProps['worlds.steam.enabled']).toBeUndefined();
+    expect(basicProps['worlds.steam.toolset'].enum).toEqual(['auto', 'minimal', 'full']);
+    expect(basicProps['worlds.steam.toolset']['x-hot']).toBe(true);
+
     const privProps = groups[1].schema.properties as unknown as Record<string, Record<string, unknown>>;
     expect(privProps['worlds.steam.screenshotReachOut']['x-warning']).toBe(true);
     expect(privProps['worlds.steam.friendsEnabled']['x-warning']).toBe(true);
@@ -248,12 +256,63 @@ describe('面板:保存与校验', () => {
     expect(privProps['worlds.steam.communityNotify']['x-warning']).toBe(true);
   });
 
-  it('前端 client.js 正确识别后端 QrLoginStatus 的 pending / scanned / timeout / authenticated / error 状态', () => {
-    const clientSrc = readFileSync(join(process.cwd(), 'src', 'webui', 'client.js'), 'utf8');
+  it('前端 client.ts 正确识别后端 QrLoginStatus、具备高危动作前置风险确认门且产物含哈希与零 cortico 运行时 import', () => {
+    const clientSrc = readFileSync(join(process.cwd(), 'src', 'webui', 'client.ts'), 'utf8');
     expect(clientSrc).toContain("qr.status === 'pending'");
     expect(clientSrc).toContain("qr.status === 'scanned'");
     expect(clientSrc).toContain("qr.status === 'timeout'");
     expect(clientSrc).toContain("qr.status === 'authenticated'");
     expect(clientSrc).toContain("qr.status === 'error'");
+    // 高危动作（扫码登录、安装桥接）必须经过强制前置风险确认门，不可因页面折叠而绕过风险告知
+    expect(clientSrc).toContain('requestQrWithRiskGate');
+    expect(clientSrc).toContain('requestInstallWithRiskGate');
+    expect(clientSrc).toContain('openRiskGate');
+    expect(clientSrc).toContain('ui.drawer(');
+
+    const pkg = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')) as {
+      cortico: { webUiClient: string; webUiStyle: string };
+    };
+    expect(pkg.cortico.webUiClient).toMatch(/^dist\/webui-[a-f0-9]{12}\.js$/);
+    expect(pkg.cortico.webUiStyle).toMatch(/^dist\/webui-[a-f0-9]{12}\.css$/);
+    const builtJs = readFileSync(join(process.cwd(), pkg.cortico.webUiClient), 'utf8');
+    expect(builtJs).not.toMatch(/\bfrom\s*['"]cortico\//);
+  });
+
+  it('双层 i18n：zh/en 键集与占位符 100% 对齐，且外部用户翻译文件具备 5 道防呆回退护栏', () => {
+    const parity = validateLocaleParity(ZH_LOCALE, EN_LOCALE);
+    expect(parity).toEqual({ ok: true, missingInEn: [], extraInEn: [], placeholderMismatches: [] });
+
+    const dir = mkdtempSync(join(tmpdir(), 'steam-i18n-'));
+    try {
+      const localesDir = join(dir, 'steam', 'locales');
+      mkdirSync(localesDir, { recursive: true });
+      // 合法覆盖 + 占位符错误键 + 未知键 + 空串 + 原型污染键
+      writeFileSync(
+        join(localesDir, 'ja.json'),
+        JSON.stringify({
+          'panel.save': '保存する',
+          'panel.social.refreshed': '占位符少了括号',
+          'unknown.extra.key': 'ignored',
+          'panel.clear': '   ',
+          __proto__: { polluted: true },
+        }),
+        'utf8',
+      );
+      writeFileSync(join(localesDir, 'ko.json'), '{not-valid-json', 'utf8');
+
+      const i18n = createSteamI18n(dir);
+      const ja = i18n.resolve('ja');
+      expect(ja['panel.save']).toBe('保存する');
+      // 占位符不匹配自动回退官方英文
+      expect(ja['panel.social.refreshed']).toBe(EN_LOCALE['panel.social.refreshed']);
+      // 空白串自动回退官方英文
+      expect(ja['panel.clear']).toBe(EN_LOCALE['panel.clear']);
+      // 损坏 JSON 静默回退官方英文不抛错
+      expect(i18n.resolve('ko')['panel.save']).toBe(EN_LOCALE['panel.save']);
+      // 浏览器端透传仅含清洗后的 panel.* 合法覆盖
+      expect(i18n.clientOverlay('ja', 'panel.')).toEqual({ 'panel.save': '保存する' });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
